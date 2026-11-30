@@ -3164,6 +3164,7 @@ int vka_tex_query_count(void) {
     pthread_mutex_unlock(&g_tmu);
     return n > 0 ? n : 1;
 }
+uint64_t vka_tex_query_gen(void) { return g_live_gen + (uint64_t)g_ntreg; }
 void vka_tex_query_fill(uint32_t *out, int n) {
     pthread_mutex_lock(&g_tmu);
     int lim = g_ntreg < n ? g_ntreg : n;
@@ -3345,7 +3346,9 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                 if (w->lo >= a + im->L.size || im->gw_seen >= w->seq || im->gpu_owned) continue;
                 if (keep && !GW_TAKES(im)) continue;
                 tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
+                if (!VKA_ENV("DM_VK_GW_TEX", 1)) { im->gw_seen = w->seq; continue; }
                 if (im->track) upload_tracked(im, &t, cb); else upload_fill(im, &t, cb);
+                im->gw_seen = w->seq;
                 g_gw_late++; if (g_gw_late <= 8 || !(g_gw_late & (g_gw_late - 1))) VLOG("textures re-uploaded after a GPU write into their storage: %llu (uploads that applied pending GPU writes: %llu; pages raw global memory stores wrote: %llu)", (unsigned long long)g_gw_late, (unsigned long long)g_gw_over, (unsigned long long)g_gml_pages);
                 if (g_gw_late <= 8) VLOG("texture serial %llu %ux%u format %#x: a GPU write into its storage (%s %#llx+%#llx) is done, re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format,
                                           w->kind == GW_COPY ? "copy" : w->kind == GW_FILL ? "fill" : w->kind == GW_UPDATE ? "inline update" : "store", (unsigned long long)w->lo, (unsigned long long)(w->hi - w->lo));

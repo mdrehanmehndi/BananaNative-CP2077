@@ -1436,10 +1436,13 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             case VKA_R_GMEM_MAP: ok = gmem_map(bi); break;
             case VKA_R_GMEM_LOG: ok = gmem_log(bi); break;
             case VKA_R_TEX_QUERY: {
+                static uint64_t tq_sub = ~0ull, tq_gen = ~0ull; static VkDescriptorBufferInfo tq_bi;
+                uint64_t sub = vka_fence_last(), gen = vka_tex_query_gen();
+                if (tq_sub == sub && tq_gen == gen && tq_bi.buffer) { *bi = tq_bi; ok = 1; break; }
                 int n = vka_tex_query_count();
                 size_t sz = (1 + (size_t)(n + 1) * DMSH_TEX_QUERY_WORDS) * 4;
                 vka_span s; ok = vka_scratch(sz, V.sb_align, &s);
-                if (ok) { vka_tex_query_fill((uint32_t *)s.ptr, n); *bi = (VkDescriptorBufferInfo){s.buf, s.off, sz}; }
+                if (ok) { vka_tex_query_fill((uint32_t *)s.ptr, n); tq_bi = *bi = (VkDescriptorBufferInfo){s.buf, s.off, sz}; tq_sub = sub; tq_gen = gen; }
                 break; }
             case VKA_R_SHARED_SPILL: ok = st == 5 && g_spill_range && g_spill.buf; if (ok) *bi = (VkDescriptorBufferInfo){g_spill.buf, g_spill.off, g_spill_range}; break;
             default: ok = 0; break;

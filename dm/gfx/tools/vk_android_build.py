@@ -686,7 +686,7 @@ def ps_variants(key, m):
         if from_int and fl - from_int:
             u = spv.Module(m.data()); done = spv.retype_outputs(u, from_int)
             if done: out.append((VK['MOD_UINT_MIXED'], u.data())); mask = sum(1 << l for l in done if l < 8)
-    if key in DUAL_WANT:
+    if not DUAL_WANT or key in DUAL_WANT:
         d = spv.Module(m.data())
         if spv.dual_source(d): out.append((VK['MOD_DUAL'], d.data()))
     return out, mask
