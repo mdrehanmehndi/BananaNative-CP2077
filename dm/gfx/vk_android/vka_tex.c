@@ -2571,12 +2571,12 @@ static void bindless_init(void) {
 #define HEAD(lim) ((lim) > 2 * RESERVE ? (lim) - RESERVE : (lim) / 2)
     g_ntex_slots = MIN(1u << 20, HEAD(MIN(p12.maxDescriptorSetUpdateAfterBindSampledImages, p12.maxPerStageDescriptorUpdateAfterBindSampledImages)));
     g_nsamp_slots = MIN(4096u, HEAD(MIN(p12.maxDescriptorSetUpdateAfterBindSamplers, p12.maxPerStageDescriptorUpdateAfterBindSamplers)));
-    g_nimg_slots = MIN(1u << 16, HEAD(MIN(p12.maxDescriptorSetUpdateAfterBindStorageImages, p12.maxPerStageDescriptorUpdateAfterBindStorageImages)));
+    uint32_t simg_lim = HEAD(MIN(p12.maxDescriptorSetUpdateAfterBindStorageImages, p12.maxPerStageDescriptorUpdateAfterBindStorageImages));
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12};
     vk.vkGetPhysicalDeviceFeatures2(V.pd, &f2);
-    g_ntbuf_slots = f12.descriptorBindingStorageTexelBufferUpdateAfterBind
-        ? MIN(1u << 16, HEAD(MIN(p12.maxDescriptorSetUpdateAfterBindStorageTexelBuffers, p12.maxPerStageDescriptorUpdateAfterBindStorageTexelBuffers))) : 0;
+    g_ntbuf_slots = f12.descriptorBindingStorageTexelBufferUpdateAfterBind ? MIN(1u << 16, simg_lim / 2) : 0;
+    g_nimg_slots = MIN(1u << 16, simg_lim - g_ntbuf_slots);
 #undef HEAD
 #undef MIN
     VkDescriptorSetLayoutBinding b[4] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, g_ntex_slots, VK_SHADER_STAGE_ALL, NULL}, {1, VK_DESCRIPTOR_TYPE_SAMPLER, g_nsamp_slots, VK_SHADER_STAGE_ALL, NULL},
