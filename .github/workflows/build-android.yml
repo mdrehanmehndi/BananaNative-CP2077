@@ -40,21 +40,23 @@ jobs:
         with:
           python-version: '3.12'
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK 28.2.13676358 and SDK 36
+      - name: Install Android SDK, NDK, CMake, and build-tools
         run: |
-          sdkmanager "ndk;28.2.13676358" "platforms;android-36" "build-tools;36.0.0"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "platforms;android-35" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.22.1"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
       - name: Build on-device stage and libdmsh_xlate.so
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
         run: |
           zsh android/ondevice/build.sh "${{ runner.temp }}/pack-work" all
 
       - name: Build Android APK (libnxhost + launcher)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
         run: |
           cd android/app
           chmod +x gradlew
