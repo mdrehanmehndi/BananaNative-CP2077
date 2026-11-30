@@ -997,10 +997,15 @@ int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
                 if (g_sg[j].hi <= pa0 || !g_sg[j].bda) continue;
                 uint64_t lo_p = pa0 > g_sg[j].lo ? pa0 : g_sg[j].lo;
                 uint64_t hi_p = pa1 < g_sg[j].hi ? pa1 : g_sg[j].hi;
-                if (n < max) {
-                    lo[n] = g_va[k].va + (lo_p - pa0);
-                    hi[n] = g_va[k].va + (hi_p - pa0);
-                    bda[n] = g_sg[j].bda + (lo_p - g_sg[j].lo);
+                uint64_t v_lo = g_va[k].va + (lo_p - pa0);
+                uint64_t v_hi = g_va[k].va + (hi_p - pa0);
+                uint64_t v_bda = g_sg[j].bda + (lo_p - g_sg[j].lo);
+                if (n > n_phys && hi[n - 1] == v_lo && bda[n - 1] + (hi[n - 1] - lo[n - 1]) == v_bda) {
+                    hi[n - 1] = v_hi;
+                } else if (n < max) {
+                    lo[n] = v_lo;
+                    hi[n] = v_hi;
+                    bda[n] = v_bda;
                     n++;
                 } else { overflow = 1; break; }
             }
