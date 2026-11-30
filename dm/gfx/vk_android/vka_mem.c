@@ -904,11 +904,23 @@ static const seg_t *lookup(uintptr_t a, seg_t *tmp) {   // the segment holding a
     pthread_rwlock_unlock(&g_rw);
     return r;
 }
-int vka_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDeviceAddress *bda) {
+void mtl_pool_need(const void *addr, uint64_t len, const char *why);
+static int vka_addr_lookup(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDeviceAddress *bda) {
     seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp);
     int ok = g && len <= g->hi - addr;
     if (ok) { if (buf) *buf = g->buf; if (off) *off = addr - g->buf_lo; if (bda) *bda = g->bda ? g->bda + (addr - g->buf_lo) : 0; }
     return ok;
+}
+int vka_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDeviceAddress *bda) {
+    if (vka_addr_lookup(addr, len, buf, off, bda)) return 1;
+    if (addr >= atomic_load_explicit(&g_va_min, memory_order_acquire) && addr < atomic_load_explicit(&g_va_max, memory_order_acquire)) {
+        uint64_t pa = 0;
+        if (va_translate(addr, &pa, NULL, NULL)) {
+            mtl_pool_need((const void *)(uintptr_t)addr, len ? len : 1, "a virtual pool address");
+            return vka_addr_lookup(addr, len, buf, off, bda);
+        }
+    }
+    return 0;
 }
 int vka_cpu_ptr(uint64_t addr, uint64_t len, const void **ptr) {
     seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp);
@@ -931,7 +943,16 @@ void vka_mem_describe(uint64_t addr, char *out, size_t n) {
     pthread_rwlock_unlock(&g_rw);
 }
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
-    seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp); uint64_t n = 0;
+    seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp);
+    if (!g && addr >= atomic_load_explicit(&g_va_min, memory_order_acquire) && addr < atomic_load_explicit(&g_va_max, memory_order_acquire)) {
+        uint64_t pa = 0, vhi = 0;
+        if (va_translate(addr, &pa, NULL, &vhi)) {
+            uint64_t need = vhi - addr; if (len && need > len) need = len;
+            mtl_pool_need((const void *)(uintptr_t)addr, need ? need : 1, "a virtual pool address");
+            g = lookup((uintptr_t)addr, &tmp);
+        }
+    }
+    uint64_t n = 0;
     if (g) { n = g->hi - addr; if (n > len) n = len; *buf = g->buf; *off = addr - g->buf_lo; }
     return n;
 }
@@ -1065,7 +1086,7 @@ void mtl_pool_add(const void *mem, uint64_t size) {
     int placed = 0, lg = 0, lazy = 0, part = 0; uint64_t t0 = mono_ns(), tot = 0; seglist l = {0};
     if (can_place(size) && lazy_on()) { lazy = 1; part = vkp_by_parts(size, part_min(), part_gran()); }
     else if (can_place(size)) { pthread_mutex_lock(&g_pl); placed = place_pool((uintptr_t)mem, size, &l, &lg, &tot, NULL); pthread_mutex_unlock(&g_pl); }
-    else placed = vka_addr((uintptr_t)mem, size, NULL, NULL, NULL);   // the selftest's mapped allocation
+    else placed = vka_addr_lookup((uintptr_t)mem, size, NULL, NULL, NULL);   // the selftest's mapped allocation
     pthread_mutex_lock(&g_pmu);
     if (g_npool == g_poolcap) { g_poolcap = g_poolcap ? g_poolcap * 2 : 64; g_pool = realloc(g_pool, (size_t)g_poolcap * sizeof *g_pool); }
     g_pool[g_npool++] = (pool_ent){(uintptr_t)mem, size, l, lazy, part, ++g_pool_id, 0, 0, 0, part ? calloc((size_t)(size / part_gran() / 64 + 1), 8) : NULL};
@@ -1079,7 +1100,7 @@ void mtl_pool_add(const void *mem, uint64_t size) {
                                                       mem, (unsigned long long)size, (unsigned long long)(part_gran() >> 20), (unsigned long long)(part_min() >> 20));
         return;
     }
-    VkDeviceAddress bda = 0; vka_addr((uintptr_t)mem, 1, NULL, NULL, &bda);
+    VkDeviceAddress bda = 0; vka_addr_lookup((uintptr_t)mem, 1, NULL, NULL, &bda);
     if (!placed) { static _Atomic int nred; if (size && atomic_fetch_add(&nred, 1) < 8) VRED("memory pool %p+%#llx is not in placed memory: the GPU does not see it", mem, (unsigned long long)size); }
     else if (first) VLOG("memory pool %p+%#llx placed at device address %#llx (%.1f ms)", mem, (unsigned long long)size, (unsigned long long)bda, (mono_ns() - t0) / 1e6);
     if (lg) placed_line(tot);
@@ -1135,7 +1156,7 @@ static __thread negent t_neg[NNEG];
 // two of them as well. Called without the locks
 static void join_placed(const pool_ent *p, uintptr_t a, uintptr_t e, const char *why) {
     uintptr_t sa = a > p->mem ? a : p->mem, se = e < p->mem + p->size ? e : p->mem + p->size;
-    if (se <= sa || vka_addr(sa, se - sa, NULL, NULL, NULL)) return;
+    if (se <= sa || vka_addr_lookup(sa, se - sa, NULL, NULL, NULL)) return;
     pthread_mutex_lock(&g_pmu); int q = join_queue(p->id, sa, se, why); pthread_mutex_unlock(&g_pmu);
     static _Atomic int n; int k = atomic_fetch_add(&n, 1);
     if (q && (k < 4 || !(k & 63))) VLOG("memory pool %#lx+%#llx (placed by parts): the GPU is given %#lx+%#lx (%s) across parts placed earlier: they are joined into one at the replay's next submission",
@@ -1158,7 +1179,7 @@ void mtl_pool_need(const void *addr, uint64_t len, const char *why) {
         }
         return;
     }
-    if (vka_addr(a, e - a, NULL, NULL, NULL)) return;   // placed already (the common case: one lookup, cached per thread)
+    if (vka_addr_lookup(a, e - a, NULL, NULL, NULL)) return;   // placed already (the common case: one lookup, cached per thread)
     negent *ng = &t_neg[(a >> 16) & (NNEG - 1)];
     uint64_t gen = atomic_load_explicit(&g_lzgen, memory_order_acquire);
     if (ng->gen == gen && a >= ng->a && e <= ng->e) return;
@@ -1185,7 +1206,7 @@ void mtl_pool_need(const void *addr, uint64_t len, const char *why) {
                                    (pe.size - pe.pbytes) / 1048576.0, (unsigned long)a, (unsigned long)(e - a), why);   // (before: it takes seconds for a pool of GiB)
         pthread_mutex_lock(&g_pl);
         int placed = place_pool(plo, phi - plo, &l, &lg, &tot, &mine);
-        if (placed && !whole) span = !vka_addr(sa, se - sa, NULL, NULL, NULL);
+        if (placed && !whole) span = !vka_addr_lookup(sa, se - sa, NULL, NULL, NULL);
         pthread_mutex_unlock(&g_pl);
         pthread_mutex_lock(&g_pmu);   // (mtl_pool_del waits while the pool is being placed: it is still in the table)
         uint32_t nparts = 0, nspan = 0;
