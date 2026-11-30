@@ -38,7 +38,7 @@ import game as G           # noqa: E402
 import dmsh_chain          # noqa: E402
 
 LONG = {'vs': 'vertex', 'hs': 'hull', 'ds': 'domain', 'gs': 'geometry', 'ps': 'pixel', 'cs': 'compute', 'ts': 'task', 'ms': 'mesh'}
-OWN = ('shader_map.tsv', 'shader_pairs.tsv', 'shader_seen.tsv', 'vk_delta.tsv')   # the tables the layer's profile makes itself (the manifest is the game's full build's)
+OWN = ('shader_map.tsv', 'shader_pairs.tsv', 'shader_facts.tsv', 'shader_seen.tsv', 'vk_delta.tsv')   # the tables the layer's profile makes itself (the manifest is the game's full build's)
 STATE = 'layer_state.json'   # in lib/v-<V>/: the inputs digests and vertex pairs of the last run, saved as it starts (carry_results)
 BUILT = 'built.tsv'          # in lib/v-<V>/: what that version built (write_built); <layer folder>/built.tsv is the older place, read for its rows of that version
 GRACE_S = 60                 # a request pair younger than this that does not read back may still be being written by the host: left for the next run
@@ -169,6 +169,27 @@ def make_inputs(game, reqs, pairs, work):
     (prof / 'shader_map.tsv').write_text('package\tindex\tstage\tdm_ctl_sha16\tsource\n' + '\n'.join(rows) + '\n')
     old = game.table('shader_pairs.tsv'); keep = [ln for ln in old.read_text().splitlines() if ln.strip() and not ln.startswith('#')] if old.is_file() else []
     (prof / 'shader_pairs.tsv').write_text('# the game\'s pairs and the requested programs\' (shader_layer.py)\n' + '\n'.join(keep + [f'{v}\t{p}' for v, p in pairs]) + '\n')
+    import json as _json, struct as _struct
+    facts = {}
+    old_f = game.table('shader_facts.tsv')
+    if old_f.is_file():
+        for ln in old_f.read_text().splitlines():
+            if ln.strip() and not ln.startswith('#') and '\t' in ln:
+                fk, fv = ln.split('\t', 1)
+                facts[fk] = _json.loads(fv)
+    for k, (ctl, code, st) in sorted(reqs.items()):
+        if st == 'cs' and 'local' not in facts.get(k, {}):
+            at = (0x58, 0x64) if S.nvn2_ctl(ctl) else (0x748, 0x754)
+            if len(ctl) >= at[1] + 4:
+                x, y, z = _struct.unpack_from('<3I', ctl, at[0])
+                sh = _struct.unpack_from('<I', ctl, at[1])[0]
+                if x * y * z:
+                    f = dict(facts.get(k, {}))
+                    f['local'] = [x, y, z]
+                    f['shared'] = (sh + 15) // 16 * 16
+                    facts[k] = f
+    (prof / 'shader_facts.tsv').write_text('# compute facts from runtime .ctl headers (shader_layer.py)\n' + ''.join(
+        f'{k}\t{_json.dumps(facts[k], sort_keys=True, separators=(",", ":"), ensure_ascii=False)}\n' for k in sorted(facts)))
     return pkg, prof.parent
 
 
