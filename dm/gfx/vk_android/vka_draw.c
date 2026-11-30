@@ -3428,8 +3428,8 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     // DM_VK_DISPATCH_SKIP_KEY=<hex key>[,…]: the dispatches of those compute shaders are recorded without their vkCmdDispatch (by shader instead of by index)
     const char *sks = getenv("DM_VK_DISPATCH_SKIP_KEY");
     for (const char *p = sks; !skip && p && *p;) { char *e; unsigned long long k = strtoull(p, &e, 16); if (e == p) break; skip = k == sh[5]->key; p = *e == ',' ? e + 1 : e; }
-    if (lg) VLOG("dispatch %llu: %016llx groups %d,%d,%d%s local %u,%u,%u shared %u flags %#x%s", di, (unsigned long long)sh[5]->key, dp->x, dp->y, dp->z, dp->ind ? " (indirect)" : "",
-                 sh[5]->e->local[0], sh[5]->e->local[1], sh[5]->e->local[2], sh[5]->e->shared, sh[5]->e->flags, skip ? " SKIPPED" : "");
+    if (lg) { uint32_t ia[3] = {0}; if (dp->ind) cpu_read(dp->ind, ia, 12); VLOG("dispatch %llu: %016llx groups %d,%d,%d%s (ind %u,%u,%u) local %u,%u,%u shared %u flags %#x%s", di, (unsigned long long)sh[5]->key, dp->x, dp->y, dp->z, dp->ind ? " (indirect)" : "", ia[0], ia[1], ia[2],
+                 sh[5]->e->local[0], sh[5]->e->local[1], sh[5]->e->local[2], sh[5]->e->shared, sh[5]->e->flags, skip ? " SKIPPED" : ""); }
     if (skip) { vka_barrier(g_cb); g_dispatches++; return; }
     if (vka_gp_active) vka_gp_note('c', sh[5]->key, 0, dp->ind ? 0 : (uint64_t)(dp->x > 0 ? dp->x : 0) * (uint64_t)(dp->y > 0 ? dp->y : 0) * (uint64_t)(dp->z > 0 ? dp->z : 0));
     vka_rw_pre(g_cb);   // DM_VK_RANGE_WATCH
