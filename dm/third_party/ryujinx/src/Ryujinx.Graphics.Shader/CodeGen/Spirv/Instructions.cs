@@ -1613,7 +1613,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             SpvInstruction resultType = colorIsVector ? context.TypeVector(context.TypeFP32(), 4) : context.TypeFP32();
 
-            if (intCoords)
+            if (intCoords && !(declaration.IsSeparate && !texOp.IsSeparate))
             {
                 image = context.Image(declaration.ImageType, image);
             }
@@ -1697,7 +1697,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SamplerDeclaration declaration = context.Samplers[texOp.GetTextureSetAndBinding()];
             SpvInstruction image = GenerateSampledImageLoad(context, texOp, declaration, ref srcIndex);
 
-            image = context.Image(declaration.ImageType, image);
+            if (!(declaration.IsSeparate && !texOp.IsSeparate))
+            {
+                image = context.Image(declaration.ImageType, image);
+            }
 
             SpvInstruction result = context.ImageQuerySamples(context.TypeS32(), image);
 
@@ -1713,7 +1716,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SamplerDeclaration declaration = context.Samplers[texOp.GetTextureSetAndBinding()];
             SpvInstruction image = GenerateSampledImageLoad(context, texOp, declaration, ref srcIndex);
 
-            image = context.Image(declaration.ImageType, image);
+            if (!(declaration.IsSeparate && !texOp.IsSeparate))
+            {
+                image = context.Image(declaration.ImageType, image);
+            }
 
             if (texOp.Index == 3)
             {
@@ -2491,6 +2497,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
                 image = context.SampledImage(declaration.SampledImageType, image, sampler);
                 if (imageIndexed || samplerIndexed)
+                {
+                    MarkNonUniform(context, image);
+                }
+            }
+            else if (declaration.IsSeparate)
+            {
+                image = context.Load(declaration.ImageType, image);
+                if (imageIndexed)
                 {
                     MarkNonUniform(context, image);
                 }

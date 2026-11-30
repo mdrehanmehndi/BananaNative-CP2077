@@ -633,7 +633,17 @@ def finish(key, w, job, c1):
         if spv.shuffle_lds(x, VK['SHARED_MAX']): mods.append((VK['MOD_SHUFFLE_LDS'], x.data()))
     for variant, data in mods:
         err = validate(data, w, f'{key}_{variant}')
-        if err: return 'spirv-val failed', err, None
+        if err:
+            dm_m = re.search(r"'(\d+)\[%\d+\]' does not match Pointer <id> '(\d+)\[%\d+\]'", err)
+            if dm_m:
+                tid, pid = int(dm_m.group(1)), int(dm_m.group(2))
+                dm = spv.Module(data)
+                pdef = next((y for y in dm.ins if len(y) > 2 and y[2] == pid and (y[0] & 0xffff) not in spv.NO_RESULT_OPS), None)
+                pty = dm.types.get(pdef[1]) if pdef else None
+                ptee = dm.types.get(pty[3]) if pty and (pty[0] & 0xffff) == spv.OP_TYPE_POINTER and len(pty) > 3 else None
+                lins = next((y for y in dm.ins if (y[0] & 0xffff) == spv.OP_LOAD and len(y) > 3 and y[3] == pid), None)
+                print(f'spirv-val detail {key}_{variant}: res_ty={dm.types.get(tid)} load={lins} ptr_def={pdef} ptr_ty={pty} pointee={ptee}', file=sys.stderr, flush=True)
+            return 'spirv-val failed', err, None
     fa = facts_of(key, stage, m, job, res)
     if hmma: fa['flags'] |= VK['F_HMMA']; fa['hmma_fns'] = [spv.HMMA_NAME]   # (lowered: the helper function is gone)
     if gl: fa['flags'] |= VK['F_GL_DEPTH']

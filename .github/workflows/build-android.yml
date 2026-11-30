@@ -56,6 +56,12 @@ jobs:
         run: |
           zsh android/ondevice/build.sh "${{ runner.temp }}/pack-work" all
 
+      - name: Cache Android debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+
       - name: Build Android APK (libnxhost + launcher)
         run: |
           cd android/app
