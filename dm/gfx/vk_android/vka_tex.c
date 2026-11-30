@@ -3114,6 +3114,34 @@ int vka_tex_id_target(int id) {
     pthread_mutex_unlock(&g_tmu);
     return t;
 }
+int vka_tex_query_count(void) {
+    pthread_mutex_lock(&g_tmu);
+    int n = g_ntreg;
+    pthread_mutex_unlock(&g_tmu);
+    return n > 0 ? n : 1;
+}
+void vka_tex_query_fill(uint32_t *out, int n) {
+    pthread_mutex_lock(&g_tmu);
+    int lim = g_ntreg < n ? g_ntreg : n;
+    out[0] = (uint32_t)(lim > 0 ? lim - 1 : 0);
+    for (int id = 0; id < n; id++) {
+        uint32_t *row = out + 1 + (size_t)id * DMSH_TEX_QUERY_WORDS;
+        if (id <= 0 || id >= g_ntreg || !g_treg[id].t.serial) { memset(row, 0, DMSH_TEX_QUERY_WORDS * 4); continue; }
+        const treg_ent *e = &g_treg[id];
+        uint32_t w = e->t.d.width ? e->t.d.width : 1, h = e->t.d.height ? e->t.d.height : 1;
+        int t = e->has_v && e->v.set_target ? e->v.target : e->t.d.target;
+        uint32_t d = t == NVN_TEXTURE_TARGET_3D ? (e->t.d.depth ? e->t.d.depth : 1)
+                   : (t == NVN_TEXTURE_TARGET_CUBEMAP ? 6 : (t == NVN_TEXTURE_TARGET_2D_ARRAY || t == NVN_TEXTURE_TARGET_1D_ARRAY || t == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) && e->t.d.depth ? e->t.d.depth : 1);
+        uint32_t lv = e->t.d.levels ? e->t.d.levels : 1;
+        if (e->has_v && e->v.set_levels && e->v.nlevels) lv = e->v.nlevels;
+        if (e->has_v && e->v.set_layers && e->v.nlayers && t != NVN_TEXTURE_TARGET_3D) d = e->v.nlayers;
+        row[0] = w; row[1] = h; row[2] = d; row[3] = lv;
+        row[4] = e->t.d.samples > 1 ? e->t.d.samples : 1;
+        row[5] = 0;
+    }
+    memset(out + 1 + (size_t)n * DMSH_TEX_QUERY_WORDS, 0, DMSH_TEX_QUERY_WORDS * 4);
+    pthread_mutex_unlock(&g_tmu);
+}
 // 1 when texture ID id's image (or registration) can form a Vulkan cube / cube-array view (square, 6+ layers a multiple of 6, 1 sample, view layers >= 6); 0 otherwise
 int vka_tex_id_can_cube(int id) {
     pthread_mutex_lock(&g_tmu);

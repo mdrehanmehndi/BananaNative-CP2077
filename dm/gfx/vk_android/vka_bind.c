@@ -106,6 +106,7 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
             case DMSH_VK_KIND_SHARED_SPILL:
                 if (!b->bytes || b->bytes % 4) return refuse(why, whyn, "binding %u: shared memory spill of %u bytes a slice", b->binding, b->bytes);
                 r.what = VKA_R_SHARED_SPILL; r.size = b->bytes; break;
+            case DMSH_VK_KIND_TEX_QUERY: r.what = VKA_R_TEX_QUERY; break;
             default: return refuse(why, whyn, "binding %u: kind %u", b->binding, b->kind);
             }
             if (r.what == VKA_R_BUF && r.desc == 7 /* VK_DESCRIPTOR_TYPE_STORAGE_BUFFER */) {
@@ -136,9 +137,9 @@ static void c0_sample_rows(uint8_t *d, uint32_t samples) {
     memcpy(d + DMSH_C0_SAMPLE_TABLE, pos[l], DMSH_C0_SAMPLE_BYTES); memcpy(d + DMSH_C0_SAMPLE_INFO, info, sizeof info);
 }
 
-size_t vka_drv_size(int bank) { return bank == DMSH_PUSH_BANK ? DMSH_PUSH_SIZE : DMSH_DRV_SIZE; }
+size_t vka_drv_size(int bank) { return bank == DMSH_PUSH_BANK ? (size_t)DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE : DMSH_DRV_SIZE; }
 void vka_drv_fill(const vka_bstate *s, int st, int bank, int pool, uint8_t *d) {
-    if (bank == DMSH_PUSH_BANK) { memcpy(d, s->push[st == 5], DMSH_PUSH_SIZE); return; }
+    if (bank == DMSH_PUSH_BANK) { memcpy(d, s->push[st == 5], (size_t)DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE); return; }
     memset(d, 0, DMSH_DRV_SIZE);
     if (bank == 0) {
         int base = c0_ssbo_base(st);

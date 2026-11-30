@@ -133,6 +133,15 @@ HLE_FORCE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", "display HDR
 __attribute__((weak)) int dm_render_max_res(void) { return -1; }
 HLE_FORCE("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolutionEPKNS0_7DisplayE", "the display's largest buffer: 4K in console mode, the 1080p screen in handheld mode (render_cfg: the output's)", Result, h_vi_MaxRes, uint32_t *res, const void *disp) {
     (void)disp; int r = dm_render_max_res(); if (res) *res = r >= 0 ? (uint32_t)r : dm_opmode() == 1 ? 3 : 1; return RES_OK; }
+// The SDK only accepts its own default display (SDK 20.5.3, sdk+0x55dbd0). Answer for the display OpenDefaultDisplay returns here,
+// with the guest's fixed refresh rate in Hz. Cyberpunk 2077 treats a zero as VRR and keeps rebuilding its swap chain when trying to use four active textures.
+int nvn_vsync_hz(void);
+HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPKNS0_7DisplayE", "display refresh rate in Hz from guest vsync", Result, h_vi_RefreshRate,
+          uint32_t *out, const void *disp) {
+    if (disp != &g_display) return 0x272;
+    if (out) *out = (uint32_t)nvn_vsync_hz();
+    return RES_OK;
+}
 HLE_FORCE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", "display VRR: not supported (fixed refresh rate)", Result, h_vi_VrrSupported, uint8_t *on, const void *disp) {
     (void)disp; if (on) *on = 0; return RES_OK; }
 HLE_FORCE("_ZN2nn2vi23SetDisplayVrrCapabilityEPNS0_7DisplayEb", "display VRR capability: the host has no VRR", Result, h_vi_SetVrr, void *disp, unsigned on) {

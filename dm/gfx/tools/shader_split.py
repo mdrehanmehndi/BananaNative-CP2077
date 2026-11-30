@@ -46,6 +46,7 @@
 #       Mac host), each a VNVN record with one code area and control section (frostbite.py), see frostbite_jobs and frostbite_shaders
 #   · PDAT (the engine with the namespace phx, Kirby Air Riders): flatbuffer records tagged PMAP, zstd frames in the .dat archives, each holding a program's control sections and code areas, see pdat_jobs and pdat_shaders
 #   · Unreal Engine 3 (Batman: Arkham Knight): shader records in its global shader cache (BMSG) and in the packages (the combined shader cache), whose compressed chunks are Oodle blocks decoded by the game's own decoder in the Mac host, see ue3_body and ue3_shaders
+#   · REDengine 4 (Cyberpunk 2077): NVN2 stages in version 8 and 10 RDHS caches, see rdhs_nvn2_shaders
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
 #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
 # Stage: BNSH uses the stage slot; BAHS uses bits 10..13 of SPH word 0 (1 vertex 2 hull 3 domain 4 geometry 5 pixel), and a compute header means compute.
@@ -2969,7 +2970,7 @@ def unity_pass_pairs(o, programs):
                         program = programs.get((plat, sp.get('m_BlobIndex')))
                         if program and program[0] == stage:
                             _, ctl, code = program
-                            stages[stage][skey(ctl, code)] = code
+                            stages[stage][skey(ctl, code)] = (ctl, code)
                 cover = pixel_input_cover(stages['ps'])
                 pairs.update((v, f) for v in stages['vs'] for f in cover)
     return pairs
@@ -3105,7 +3106,7 @@ def pixel_input_cover(shaders):
         k = min(ins, key=lambda k: (-len(ins[k] & left), k)); cover.append(k); left -= ins[k]
     return cover
 
-SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#RDHS4@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
 # Unreal Engine 3's shader caches (ue3_shaders, '#UE3@'); MonoGame's effects, whose passes may name no vertex shader and keep the one bound (Celeste: 10 of its 13 effects draw through SpriteBatch's vertex shader, which is in main); Next Level Games'
 # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); control sections loose in main
 # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs; YEBIS's effect file (tfxo_shaders); and Sumo's Ninty_NX descriptors and NVNsh records, one stage
@@ -3117,7 +3118,7 @@ def separable_pairs(keys):
     All pairs would be 376 × 375 rows; the cover needs a few rows × 376. No single-stage vertex shader, no cover"""
     single = [v for v in keys if keys[v][1] == 'vs' and any(s in keys[v][0] for s in SINGLE_STAGE) and '#var' not in keys[v][0]]   # '#var': a GLSLC output of several stages (glslc_program)
     if not single: return set(), []
-    cover = pixel_input_cover({k: v[3] for k, v in keys.items() if v[1] == 'ps'})
+    cover = pixel_input_cover({k: (v[2], v[3]) for k, v in keys.items() if v[1] == 'ps'})
     return {(v, p) for v in single for p in cover}, cover
 
 SMASH_ARC = struct.pack('<Q', 0xABCDEF9876543210)   # smash_arc.MAGIC (scan_file reads only the first bytes, without importing the reader)
@@ -3376,11 +3377,70 @@ def scan_file(args):
         print(f'[RED] {why} (its shaders are left out)', flush=True)
         return args[1], {}, set(), ('unreadable', why)
 
+RDHS = b'RDHS'
+RDHS_MATERIAL = RDHS + struct.pack('<I', 10)
+RDHS_STATIC = RDHS + struct.pack('<I', 8)
+
+def rdhs_nvn2_shaders(d, label, static):
+    """REDengine 4's Switch 2 shader caches. Each record has a key (8 bytes for static, 16 for material), a u32 payload length, then a 0x30-byte descriptor,
+    the NVN2 code and control bytes, and three-byte metadata entries. The descriptor has the two GPU lengths at +8 and the entry count at +0x2c.
+    The version 10 material footer points at the index after the shaders. Version 8 static caches put metadata before the shaders and give their count in the footer."""
+    if static:
+        end = len(d) - 32
+        count, = field(d, '<I', end + 4, label)
+        if not 0 < count <= end // (0x3c + NVN2_KEY_CTL + 4): red(f'{label}: invalid static shader count {count}')
+        # The static footer gives no shader start. Find the first control section with a matching record header, then walk every record to the footer.
+        at = 0
+        magic = CTL_MAGIC + b'\xc9\0\0\0'
+        while (c := d.find(magic, at, end - NVN2_KEY_CTL + len(magic))) >= 0:
+            at = c + len(magic)
+            nc, nk = struct.unpack('<I16xI', d[c + 0x30:c + 0x48])
+            start = c - nk - 0x3c
+            if start < 0 or nc < NVN2_KEY_CTL or nk < 4: continue
+            size, _, code_len, ctl_size = struct.unpack('<IQII', d[start + 8:start + 28])
+            if (nk, nc) == (code_len, ctl_size) and c + nc <= start + 12 + size <= end:
+                at = start
+                break
+        else:
+            red(f'{label}: cannot find the first static shader record')
+        key_size = 8
+    else:
+        footer = len(d) - 48
+        end, = field(d, '<Q', footer + 8, label)
+        if not 0 < end <= footer: red(f'{label}: invalid material index offset {end:#x}')
+        at, key_size = 0, 16
+    out = []
+    while at < end:
+        where = f'{label} RDHS record at {at:#x}'
+        payload = at + key_size + 4
+        code_at = payload + 0x30
+        if code_at > end: red(f'{where}: truncated shader descriptor')
+        size, = struct.unpack('<I', d[payload - 4:payload])
+        nk, nc = struct.unpack('<II', d[payload + 8:payload + 16])
+        entries, = struct.unpack('<I', d[payload + 0x2c:code_at])
+        nxt = payload + size
+        if nc < NVN2_KEY_CTL or nk < 4 or nxt > end or size != 0x30 + nk + nc + 3 * entries:
+            red(f'{where}: inconsistent payload, code, control or metadata lengths')
+        c = code_at + nk
+        code, ctl = d[code_at:c], d[c:c + nc]
+        if not nvn2_ctl(ctl) or struct.unpack_from('<I', ctl, 0x30)[0] != nc:
+            red(f'{where}: invalid NVN2 control section')
+        st = nvn2_stage(ctl, code)
+        if not st: red(f'{where}: unrecognized NVN2 shader stage')
+        if st in ('vs', 'hs', 'ds', 'gs', 'ps') and nk < 0x80: red(f'{where}: truncated NVN2 graphics header')
+        if why := check(where, st, ctl, code): red(f'{where}: {why}')
+        out.append((f'{label}#RDHS4@{c:#x}', st, ctl, code))
+        at = nxt
+    if static and len(out) != count: red(f'{label}: read {len(out)} static shaders, expected {count}')
+    return out
+
 def scan_file_in(args):
     path, rel = args[:2]
     stem, ext = os.path.splitext(path)
     if ext in ('.data', '.patch', '.debug', '.nxpc') and os.path.exists(stem + '.dict'): return rel, {}, set(), {}   # read through its Next Level Games index (nlg_shaders)
     with open(path, 'rb') as f: head = f.read(16)
+    if ext == '.archive' and head[:8] == b'RDAR\x0c\0\0\0':   # REDengine 4 cooked assets; its Switch 2 GPU programs are kept in the separate RDHS caches.
+        return rel, {}, set(), {}
     found = Shaders(); trees = {}
     if len(args) > 2 and args[2][0] == b'ARH':   # ARH1 and ARH2 share archive jobs
         arh_shaders(path, rel, args[2][1], found)
@@ -3475,6 +3535,19 @@ def scan_file_in(args):
                 if '.fx' in entry[0] or '/shaders/' in entry[0] or entry[0].endswith(('.vs.bin', '.ps.bin', '.fs.bin')):
                     found += phyre_shaders(vbf.read(f, entry), f'/{rel}/{entry[0]}')
         return rel, uniq_keys(found), var_pairs(found), trees
+    if rel.lower().endswith('.cache'):
+        with open(path, 'rb') as f:
+            size = f.seek(0, 2)
+            f.seek(max(0, size - 48))
+            tail = f.read()
+        material = tail[-8:] == RDHS_MATERIAL
+        static = tail[-16:-8] == RDHS_STATIC
+        if material or static:
+            if len(tail) < (48 if material else 32): red(f'/{rel}: truncated RDHS footer')
+            from romfs import mmap
+            with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+                found = rdhs_nvn2_shaders(d, '/' + rel, static=not material)
+            return rel, uniq_keys(found), set(), trees
     # a file read whole: one of LARGE_FILE bytes or more is read by one worker at a time (LARGE_LOCK). Orbitals Deluxe Edition has a 6.4 GB IoStore container and
     # 0.1 to 0.9 GB videos; with every worker holding one, its full scan ran a 32 GB PC out of memory. Their shader markers occur in them by chance, so they are read
     large = head[:4] != ZSTD_MAGIC and LARGE_LOCK is not None and os.path.getsize(path) >= LARGE_FILE

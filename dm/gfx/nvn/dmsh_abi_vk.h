@@ -60,7 +60,7 @@
 // Binding kinds as numbers: the same kinds as dmsh_abi.h's DMSH_KIND_* strings (the comment names each); what fills them is the same as on Metal
 #define DMSH_VK_KIND_CBUF 1              // cbuf: uniform slot reg (c[3 + reg]), UNIFORM_BUFFER at the bound address and size
 #define DMSH_VK_KIND_C1 2                // c1: the shader's own c1 bytes (entry c1_off / c1_len in the blob), UNIFORM_BUFFER
-#define DMSH_VK_KIND_DRVCB 3             // drvcb: driver segment c[reg] (0 or 2: DMSH_DRV_SIZE bytes filled from the bindings; DMSH_PUSH_BANK: the pushed DMSH_PUSH_SIZE bytes)
+#define DMSH_VK_KIND_DRVCB 3             // drvcb: driver segment c[reg] (0 or 2: DMSH_DRV_SIZE bytes filled from the bindings; DMSH_PUSH_BANK: the pushed DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE bytes)
 #define DMSH_VK_KIND_SUPPORT 4           // support: Ryujinx's support buffer (render scale 1.0, no BGRA swap), UNIFORM_BUFFER
 #define DMSH_VK_KIND_SBUF 5              // sbuf: storage buffer slot reg, address and size from the stage's c0 table; flag RW
 #define DMSH_VK_KIND_SBUF_UBO 6          // sbuf_ubo: storage buffer whose address is in uniform slot reg at byte off
@@ -82,6 +82,7 @@
 #define DMSH_VK_KIND_SHARED_SPILL 22     // shared_spill: a compute program's shared memory past DMSH_VK_SHARED_MAX, STORAGE_BUFFER, the record's bytes per workgroup slice. Workgroup w
                                          // (linear index (z * groups y + y) * groups x + x) uses slice w mod (the bound range / bytes); slices not cleared (shared memory starts undefined)
 #define DMSH_VK_KIND_IMG_UBO 23          // img_ubo: image handle in uniform slot reg at byte off (low 20 bits the texture ID, as tex_ubo's), STORAGE_IMAGE or STORAGE_TEXEL_BUFFER; flag ATOMIC
+#define DMSH_VK_KIND_TEX_QUERY 24        // tex_query: registered texture view metadata (DMSH_TEX_QUERY_MEMBER, DMSH_TEX_QUERY_WORDS per ID), STORAGE_BUFFER
 #define DMSH_VK_KIND_UNKNOWN 255         // ?: not placed; the replay refuses the shader
 
 // Binding record flags

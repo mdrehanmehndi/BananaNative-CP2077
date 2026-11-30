@@ -1,0 +1,67 @@
+name: build-android
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build dmsh_xlate, libnxhost, and Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install system packages (zsh, ninja, clang)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh ninja-build clang
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 28.2.13676358 and SDK 36
+        run: |
+          sdkmanager "ndk;28.2.13676358" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Build on-device stage and libdmsh_xlate.so
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: |
+          zsh android/ondevice/build.sh "${{ runner.temp }}/pack-work" all
+
+      - name: Build Android APK (libnxhost + launcher)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: |
+          cd android/app
+          chmod +x gradlew
+          ./gradlew -PnxPackStage="${{ runner.temp }}/pack-work/stage" apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BananaNative-CP2077-apk
+          path: android/app/out/*.apk
+          retention-days: 14
