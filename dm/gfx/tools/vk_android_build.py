@@ -396,7 +396,7 @@ for _p in [p for p in MESH_PRIM if VS_OF.get(p)]:
 KIND = {abi.KIND_CBUF: 'CBUF', abi.KIND_C1: 'C1', abi.KIND_DRVCB: 'DRVCB', abi.KIND_SUPPORT: 'SUPPORT', abi.KIND_SBUF: 'SBUF', abi.KIND_SBUF_UBO: 'SBUF_UBO', abi.KIND_UBO_PTR: 'UBO_PTR',
         abi.KIND_TEX: 'TEX', abi.KIND_TBUF: 'TBUF', abi.KIND_IMG: 'IMG', abi.KIND_SAMP: 'SAMP', abi.KIND_SAMP_TEX: 'SAMP_TEX', abi.KIND_SAMP_ID: 'SAMP_ID', abi.KIND_TEX_UBO: 'TEX_UBO',
         abi.KIND_SAMP_UBO: 'SAMP_UBO', abi.KIND_TEX_C2A: 'TEX_C2A', abi.KIND_SAMP_C2A: 'SAMP_C2A', abi.KIND_TEX_POOL: 'TEX_POOL', abi.KIND_SAMP_POOL: 'SAMP_POOL',
-        abi.KIND_TEX_QUERY: 'TEX_QUERY',
+        abi.KIND_TEX_QUERY: 'TEX_QUERY', abi.KIND_IMG_POOL: 'IMG_POOL', abi.KIND_TBUF_POOL: 'TBUF_POOL',
         abi.KIND_GMEM_MAP: 'GMEM_MAP', abi.KIND_GMEM_LOG: 'GMEM_LOG', abi.KIND_SHARED_SPILL: 'SHARED_SPILL', abi.KIND_IMG_UBO: 'IMG_UBO', abi.KIND_UNKNOWN: 'UNKNOWN'}
 KIND_NUM = {k: VK['KIND_' + v] for k, v in KIND.items()}
 SLOT_KINDS = {abi.KIND_CBUF, abi.KIND_SAMP, abi.KIND_SAMP_TEX, abi.KIND_TEX, abi.KIND_IMG, abi.KIND_TBUF, abi.KIND_SBUF, abi.KIND_UBO_PTR, abi.KIND_SBUF_UBO, abi.KIND_TEX_UBO, abi.KIND_SAMP_UBO, abi.KIND_SAMP_ID,
@@ -438,9 +438,12 @@ def classify(stage, r, res, m):
         else: e.update(kind=abi.KIND_C1 if n == 1 else abi.KIND_DRVCB, reg=n)
     elif desc == spv.VK_STORAGE_BUFFER and re.fullmatch(r'[a-z]+_s(\d+)', nm):
         e.update(kind=abi.KIND_SBUF, index=int(re.fullmatch(r'[a-z]+_s(\d+)', nm).group(1)))
-    elif texlike and nm.endswith(POOL_SUFFIX) and r['count'] >= 33:
-        e.update(kind=abi.KIND_SAMP_POOL if desc == spv.VK_SAMPLER else abi.KIND_TEX_POOL)
-        if desc not in (spv.VK_SAMPLER, spv.VK_SAMPLED_IMAGE): e['kind'] = abi.KIND_UNKNOWN   # a pool of combined or storage images: not in the ABI
+    elif texlike and (nm.endswith(POOL_SUFFIX) or (POOL_SUFFIX + '_') in nm) and r['count'] >= 33:
+        if desc == spv.VK_SAMPLER: e['kind'] = abi.KIND_SAMP_POOL
+        elif desc == spv.VK_SAMPLED_IMAGE: e['kind'] = abi.KIND_TEX_POOL
+        elif desc == spv.VK_STORAGE_IMAGE: e['kind'] = abi.KIND_IMG_POOL
+        elif desc == spv.VK_STORAGE_TEXEL: e['kind'] = abi.KIND_TBUF_POOL
+        else: e['kind'] = abi.KIND_UNKNOWN
     elif texlike and NS['decode_ubo_tex'](nm):
         ut, us = NS['decode_ubo_tex'](nm)
         if desc == spv.VK_SAMPLER: e.update(kind=abi.KIND_SAMP_ID, reg=us[1]) if us[0] == 'id' else e.update(kind=abi.KIND_SAMP_UBO, reg=us[0], off=us[1])
@@ -503,18 +506,23 @@ def dim_byte(d):
 def place(stage, binds, m):
     """Set and binding of each record in the Vulkan ABI, written into the module"""
     base = BIND_RANGE[stage] * VK['STAGE_BINDINGS']; n = 0
+    pool_place = {
+        abi.KIND_TEX_POOL: (VK['POOL_TEX_BINDING'], VK['POOL_TEX_COUNT']),
+        abi.KIND_SAMP_POOL: (VK['POOL_SAMP_BINDING'], VK['POOL_SAMP_COUNT']),
+        abi.KIND_IMG_POOL: (VK['POOL_IMG_BINDING'], VK['POOL_IMG_COUNT']),
+        abi.KIND_TBUF_POOL: (VK['POOL_TBUF_BINDING'], VK['POOL_TBUF_COUNT']),
+    }
     for e in sorted(binds, key=lambda e: e['tbind']):
-        if e['kind'] in (abi.KIND_TEX_POOL, abi.KIND_SAMP_POOL):
+        if e['kind'] in pool_place:
             e['set'] = VK['SET_POOL']
-            e['binding'] = VK['POOL_TEX_BINDING'] if e['kind'] == abi.KIND_TEX_POOL else VK['POOL_SAMP_BINDING']
-            e['count'] = VK['POOL_TEX_COUNT'] if e['kind'] == abi.KIND_TEX_POOL else VK['POOL_SAMP_COUNT']
+            e['binding'], e['count'] = pool_place[e['kind']]
         else:
             if n >= VK['STAGE_BINDINGS']: raise ValueError(f'more than {VK["STAGE_BINDINGS"]} bindings in one stage')
             e['set'], e['binding'] = VK['SET_DRAW'], base + n; n += 1
         m.set_binding(e['id'], e['set'], e['binding'])
         if e['kind'] in SLOT_KINDS and e.get('reg') is None: e['flags'] |= VK['BF_NOSLOT']
-        if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO) and m_atomic(m, e['id']): e['flags'] |= VK['BF_ATOMIC']
-        if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO) and m_writes(m, e['id']): e['flags'] |= VK['BF_RW']
+        if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO, abi.KIND_IMG_POOL, abi.KIND_TBUF_POOL) and m_atomic(m, e['id']): e['flags'] |= VK['BF_ATOMIC']
+        if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO, abi.KIND_IMG_POOL, abi.KIND_TBUF_POOL) and m_writes(m, e['id']): e['flags'] |= VK['BF_RW']
 
 
 def m_atomic(m, vid):   # an image texel pointer on this image: its atomics

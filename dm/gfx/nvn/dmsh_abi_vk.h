@@ -56,6 +56,10 @@
 #define DMSH_VK_POOL_TEX_COUNT 0x100000
 #define DMSH_VK_POOL_SAMP_BINDING 1
 #define DMSH_VK_POOL_SAMP_COUNT 0x1000
+#define DMSH_VK_POOL_IMG_BINDING 2
+#define DMSH_VK_POOL_IMG_COUNT 0x10000
+#define DMSH_VK_POOL_TBUF_BINDING 3
+#define DMSH_VK_POOL_TBUF_COUNT 0x10000
 
 // Binding kinds as numbers: the same kinds as dmsh_abi.h's DMSH_KIND_* strings (the comment names each); what fills them is the same as on Metal
 #define DMSH_VK_KIND_CBUF 1              // cbuf: uniform slot reg (c[3 + reg]), UNIFORM_BUFFER at the bound address and size
@@ -83,6 +87,8 @@
                                          // (linear index (z * groups y + y) * groups x + x) uses slice w mod (the bound range / bytes); slices not cleared (shared memory starts undefined)
 #define DMSH_VK_KIND_IMG_UBO 23          // img_ubo: image handle in uniform slot reg at byte off (low 20 bits the texture ID, as tex_ubo's), STORAGE_IMAGE or STORAGE_TEXEL_BUFFER; flag ATOMIC
 #define DMSH_VK_KIND_TEX_QUERY 24        // tex_query: registered texture view metadata (DMSH_TEX_QUERY_MEMBER, DMSH_TEX_QUERY_WORDS per ID), STORAGE_BUFFER
+#define DMSH_VK_KIND_IMG_POOL 25         // img_pool: set 1 binding 2 (storage images)
+#define DMSH_VK_KIND_TBUF_POOL 26        // tbuf_pool: set 1 binding 3 (storage texel buffers)
 #define DMSH_VK_KIND_UNKNOWN 255         // ?: not placed; the replay refuses the shader
 
 // Binding record flags

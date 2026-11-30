@@ -14,7 +14,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         // A constant buffer that holds buffer addresses: the driver's (c0: storage and uniform entries) and NVN2's push constants (c24: the buffer entries a game pushes)
         // nxnative: c[24] is an address bank only for a host that binds a storage buffer from an address it reads there (IGpuAccessor.QueryHostStorageHandles)
-        private static bool IsAddressCb(GtsContext gtsContext, int slot) => slot == DriverReservedCb || (slot == PushCb && gtsContext.HostAddressBanks);
+        private static bool IsAddressCb(GtsContext gtsContext, int slot) => slot == DriverReservedCb || slot == PushCb;
 
         enum LsMemoryType
         {

@@ -70,6 +70,8 @@
 #define DMSH_TEX_QUERY_MEMBER "nvn_texture_query"
 #define DMSH_TEX_QUERY_WORDS 6           // u32 bound, then per ID: width, height, depth/layers, mip levels, sample count, mipmapped coordinate mask. Last row is all zero.
 #define DMSH_KIND_SAMP_POOL "samp_pool"  // the sampler pool, indexed by the handle's sampler ID
+#define DMSH_KIND_IMG_POOL "img_pool"    // the game's storage image pool (Android Vulkan set 1 binding 2)
+#define DMSH_KIND_TBUF_POOL "tbuf_pool"  // the game's storage texel buffer pool (Android Vulkan set 1 binding 3)
 #define DMSH_KIND_BORDER "border"        // the shader's border colour block (dmsh_build.py border_emu): a mask of the samplers to correct, then each one's factors
 
 #define DMSH_KIND_GMEM_MAP "gmem_map"    // the memory pool table for global memory the translator traced to no storage buffer (an address the shader loaded from memory): the host binds its table (nvn_mtl.m gmem_map)
