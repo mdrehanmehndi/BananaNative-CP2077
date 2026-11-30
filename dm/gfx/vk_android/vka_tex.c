@@ -2820,7 +2820,7 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     }
     if (e->img && VKA_ENV("DM_VK_IMG_UPGRADE", 1)) e->t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
     int ounce = dm_sdk_ounce();
-    int ounce_target = ounce && !e->img && !(e->t.d.flags & NVN_TEXTURE_FLAGS_SPARSE) && (e->t.d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY));
+    int ounce_target = ounce && !e->img && (e->t.d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY));
     int want = g_pfb_st && (g_pfb_st[id] & PFB_WANT), eager = want || e->img || ounce_target || VKA_ENV("DM_VK_EAGER_TEX", 0);
     if (want) g_pfb_st[id] &= (uint8_t)~PFB_WANT;
     vka_img *im = NULL;
@@ -2858,7 +2858,7 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     }
     uint64_t im_ser = im ? im->serial : 0;
     im_unhold_locked(im);
-    if (im && e->img) { pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }
+    if (im && (e->img || (ounce_target && iv))) { pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }
     uint32_t b0 = e->img ? 2 : 0;
     if (view && slot_put_locked((int)b0, id, view, ser, 2)) {
         ii[nw] = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
