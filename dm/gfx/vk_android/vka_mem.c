@@ -45,9 +45,9 @@
 
 static void fb_placed(uintptr_t lo, uintptr_t hi);           // File-backed pools (below): a placement took [lo, hi) from the file
 static void fb_gone(uintptr_t lo, uintptr_t hi, int back);   // a pool's range finalized (back 1: its pieces go back to anonymous memory) or released (0: dropped)
-typedef struct { uintptr_t lo, hi; VkDeviceMemory mem; VkBuffer buf; VkDeviceAddress bda; int refs, fd_alias; } seg_t;
+typedef struct { uintptr_t lo, hi, buf_lo; VkDeviceMemory mem; VkBuffer buf; VkDeviceAddress bda; int refs, fd_alias; } seg_t;
 static seg_t *g_sg; static int g_nsg, g_sgcap;   // sorted by lo, disjoint
-// Bumped (under g_rw for writing) whenever a segment comes or goes: the replay's per-thread lookup cache (vka_addr, vka_addr_run) holds while it stands
+// Bumped (under g_rw for writing, or g_va_mu for virtual-pool alias edits) whenever a segment or alias comes or goes: the replay's per-thread lookup cache and gmem_map hold while it stands
 static _Atomic uint64_t g_sg_gen = 1;
 uint64_t vka_mem_gen(void) { return atomic_load_explicit(&g_sg_gen, memory_order_acquire); }   // (vka_draw.c gmem_map: the table is kept while it stands)
 static pthread_rwlock_t g_rw = PTHREAD_RWLOCK_INITIALIZER;
@@ -74,7 +74,7 @@ static int sg_find(uintptr_t a) {   // the last segment with lo <= a, or -1; cal
 static void sg_insert(const seg_t *s) {   // caller holds g_rw for writing
     atomic_fetch_add(&g_sg_gen, 1);
     if (g_nsg == g_sgcap) { g_sgcap = g_sgcap ? g_sgcap * 2 : 64; g_sg = realloc(g_sg, (size_t)g_sgcap * sizeof *g_sg); }
-    int i = sg_find(s->lo) + 1; memmove(&g_sg[i + 1], &g_sg[i], (size_t)(g_nsg - i) * sizeof *g_sg); g_sg[i] = *s; g_nsg++;
+    int i = sg_find(s->lo) + 1; memmove(&g_sg[i + 1], &g_sg[i], (size_t)(g_nsg - i) * sizeof *g_sg); g_sg[i] = *s; g_sg[i].buf_lo = s->lo; g_nsg++;
 }
 
 // ---------- Swaps and the threads that meet them ----------
@@ -782,6 +782,93 @@ void vka_mem_rec_thread(void) {
     void *tp = __builtin_thread_pointer(), *none = NULL;
     if (!atomic_load_explicit(&g_rlc_tp, memory_order_relaxed) && VKA_ENV("DM_VK_LC_GLOBAL", 1)) atomic_compare_exchange_strong(&g_rlc_tp, &none, tp);
 }
+// ---------- Virtual pool aliases (nvnMemoryPoolMapVirtual on Android) ----------
+// Virtual pools (flags & 0x200) reserve PROT_NONE host VA outside placed guest RAM; nvnMemoryPoolMapVirtual maps slices [va, va + size) -> [pa, pa + size)
+// onto physical pools in guest RAM. Lock order: g_va_mu is a strict leaf lock (never takes g_rw, g_pl, g_pmu, or g_vp_mu).
+typedef struct { uint64_t va, pa, size; } vpool_alias_t;
+static vpool_alias_t *g_va; static int g_nva, g_cva;
+static pthread_mutex_t g_va_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_va_min = UINT64_MAX, g_va_max = 0;
+
+static void va_rebounds(void) {
+    atomic_store_explicit(&g_va_min, g_nva ? g_va[0].va : UINT64_MAX, memory_order_release);
+    atomic_store_explicit(&g_va_max, g_nva ? g_va[g_nva - 1].va + g_va[g_nva - 1].size : 0, memory_order_release);
+}
+static int va_find_locked(uint64_t a) {   // last entry with va <= a, or -1
+    int lo = 0, hi = g_nva - 1, hit = -1;
+    while (lo <= hi) { int m = (lo + hi) / 2; if (g_va[m].va <= a) { hit = m; lo = m + 1; } else hi = m - 1; }
+    return hit;
+}
+static void va_grow_locked(int need) {
+    if (need <= g_cva) return;
+    int nc = g_cva ? g_cva * 2 : 64; while (nc < need) nc *= 2;
+    g_va = realloc(g_va, (size_t)nc * sizeof *g_va); g_cva = nc;
+}
+static void va_remove_locked(uint64_t u0, uint64_t u1) {
+    if (u1 <= u0 || !g_nva) return;
+    int i = va_find_locked(u0); if (i < 0) i = 0;
+    while (i < g_nva) {
+        uint64_t a = g_va[i].va, b = a + g_va[i].size;
+        if (a >= u1) break;
+        if (b <= u0) { i++; continue; }
+        if (u0 <= a && u1 >= b) {
+            memmove(&g_va[i], &g_va[i + 1], (size_t)(g_nva - i - 1) * sizeof *g_va); g_nva--;
+        } else if (u0 > a && u1 < b) {
+            va_grow_locked(g_nva + 1);
+            memmove(&g_va[i + 2], &g_va[i + 1], (size_t)(g_nva - i - 1) * sizeof *g_va);
+            g_va[i + 1] = (vpool_alias_t){u1, g_va[i].pa + (u1 - a), b - u1};
+            g_va[i].size = u0 - a; g_nva++; i += 2;
+        } else if (u0 <= a) {
+            g_va[i].pa += u1 - a; g_va[i].va = u1; g_va[i].size = b - u1; i++;
+        } else {
+            g_va[i].size = u0 - a; i++;
+        }
+    }
+}
+void dm_vka_vpool_unmap(uint64_t va, uint64_t size) {
+    if (!size) return;
+    uint64_t end = size > UINT64_MAX - va ? UINT64_MAX : va + size;
+    pthread_mutex_lock(&g_va_mu);
+    va_remove_locked(va, end);
+    va_rebounds();
+    atomic_fetch_add_explicit(&g_sg_gen, 1, memory_order_release);
+    pthread_mutex_unlock(&g_va_mu);
+}
+void dm_vka_vpool_map(uint64_t va, uint64_t pa, uint64_t size) {
+    if (!size) return;
+    uint64_t end = size > UINT64_MAX - va ? UINT64_MAX : va + size;
+    pthread_mutex_lock(&g_va_mu);
+    va_remove_locked(va, end);
+    int i = va_find_locked(va) + 1;
+    va_grow_locked(g_nva + 1);
+    memmove(&g_va[i + 1], &g_va[i], (size_t)(g_nva - i) * sizeof *g_va);
+    g_va[i] = (vpool_alias_t){va, pa, end - va}; g_nva++;
+    if (i + 1 < g_nva && g_va[i].va + g_va[i].size == g_va[i + 1].va && g_va[i].pa + g_va[i].size == g_va[i + 1].pa) {
+        g_va[i].size += g_va[i + 1].size;
+        memmove(&g_va[i + 1], &g_va[i + 2], (size_t)(g_nva - i - 2) * sizeof *g_va); g_nva--;
+    }
+    if (i > 0 && g_va[i - 1].va + g_va[i - 1].size == g_va[i].va && g_va[i - 1].pa + g_va[i - 1].size == g_va[i].pa) {
+        g_va[i - 1].size += g_va[i].size;
+        memmove(&g_va[i], &g_va[i + 1], (size_t)(g_nva - i - 1) * sizeof *g_va); g_nva--;
+    }
+    va_rebounds();
+    atomic_fetch_add_explicit(&g_sg_gen, 1, memory_order_release);
+    pthread_mutex_unlock(&g_va_mu);
+}
+static int va_translate(uint64_t a, uint64_t *pa_out, uint64_t *vlo_out, uint64_t *vhi_out) {
+    if (a < atomic_load_explicit(&g_va_min, memory_order_acquire) || a >= atomic_load_explicit(&g_va_max, memory_order_acquire)) return 0;
+    pthread_mutex_lock(&g_va_mu);
+    int i = va_find_locked(a), hit = 0;
+    if (i >= 0 && a < g_va[i].va + g_va[i].size) {
+        *pa_out = g_va[i].pa + (a - g_va[i].va);
+        if (vlo_out) *vlo_out = g_va[i].va;
+        if (vhi_out) *vhi_out = g_va[i].va + g_va[i].size;
+        hit = 1;
+    }
+    pthread_mutex_unlock(&g_va_mu);
+    return hit;
+}
+
 static const seg_t *lookup(uintptr_t a, seg_t *tmp) {   // the segment holding a, or NULL
     lcache *c;
     if (__builtin_thread_pointer() == atomic_load_explicit(&g_rlc_tp, memory_order_relaxed)) c = &g_rlc;
@@ -793,20 +880,45 @@ static const seg_t *lookup(uintptr_t a, seg_t *tmp) {   // the segment holding a
         uint64_t t0 = mono_ns(); pthread_rwlock_rdlock(&g_rw);
         atomic_fetch_add_explicit(c == &g_rlc ? &g_lkw_rec_ns : &g_lkw_oth_ns, mono_ns() - t0, memory_order_relaxed);
     }
-    gen = atomic_load_explicit(&g_sg_gen, memory_order_relaxed);
+    gen = atomic_load_explicit(&g_sg_gen, memory_order_acquire);
     int i = sg_find(a); const seg_t *r = NULL;
     if (i >= 0 && a < g_sg[i].hi) {
         *tmp = g_sg[i]; r = tmp;
-        if (c) { if (c->gen != gen) { memset(c->s, 0, sizeof c->s); c->gen = gen; } *e = g_sg[i]; }
+        if (c && atomic_load_explicit(&g_sg_gen, memory_order_acquire) == gen) { if (c->gen != gen) { memset(c->s, 0, sizeof c->s); c->gen = gen; } *e = *tmp; }
+    } else {
+        uint64_t pa = 0, vlo = 0, vhi = 0;
+        if (va_translate(a, &pa, &vlo, &vhi)) {
+            int j = sg_find((uintptr_t)pa);
+            if (j >= 0 && (uintptr_t)pa < g_sg[j].hi) {
+                int64_t delta = (int64_t)a - (int64_t)pa;
+                uintptr_t plo = (uintptr_t)((int64_t)g_sg[j].lo + delta), phi = (uintptr_t)((int64_t)g_sg[j].hi + delta);
+                *tmp = g_sg[j];
+                tmp->lo = vlo > plo ? (uintptr_t)vlo : plo;
+                tmp->hi = vhi < phi ? (uintptr_t)vhi : phi;
+                tmp->buf_lo = plo;
+                r = tmp;
+                if (c && atomic_load_explicit(&g_sg_gen, memory_order_acquire) == gen) { if (c->gen != gen) { memset(c->s, 0, sizeof c->s); c->gen = gen; } *e = *tmp; }
+            }
+        }
     }
     pthread_rwlock_unlock(&g_rw);
     return r;
 }
 int vka_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDeviceAddress *bda) {
     seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp);
-    int ok = g && addr + len <= g->hi;
-    if (ok) { if (buf) *buf = g->buf; if (off) *off = addr - g->lo; if (bda) *bda = g->bda ? g->bda + (addr - g->lo) : 0; }
+    int ok = g && len <= g->hi - addr;
+    if (ok) { if (buf) *buf = g->buf; if (off) *off = addr - g->buf_lo; if (bda) *bda = g->bda ? g->bda + (addr - g->buf_lo) : 0; }
     return ok;
+}
+int vka_cpu_ptr(uint64_t addr, uint64_t len, const void **ptr) {
+    seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp);
+    if (!g || len > g->hi - addr) return 0;
+    uint64_t pa = 0, vlo = 0, vhi = 0;
+    if (va_translate(addr, &pa, &vlo, &vhi)) {
+        if (len > vhi - addr) return 0;
+        *ptr = (const void *)(uintptr_t)pa; return 1;
+    }
+    *ptr = (const void *)(uintptr_t)addr; return 1;
 }
 
 // Diagnostics (DM_VK_NANSCAN): the segment holding addr and its neighbours
@@ -820,7 +932,7 @@ void vka_mem_describe(uint64_t addr, char *out, size_t n) {
 }
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp); uint64_t n = 0;
-    if (g) { n = g->hi - addr; if (n > len) n = len; *buf = g->buf; *off = addr - g->lo; }
+    if (g) { n = g->hi - addr; if (n > len) n = len; *buf = g->buf; *off = addr - g->buf_lo; }
     return n;
 }
 
@@ -849,9 +961,40 @@ uint64_t vka_mem_sink(void) {
 // The placed segments in address order (raw global memory's table, vka_draw.c gmem_map): at most max, the count returned
 int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
     pthread_rwlock_rdlock(&g_rw);
-    int n = 0; for (int i = 0; i < g_nsg && n < max; i++) if (g_sg[i].bda) { lo[n] = g_sg[i].lo; hi[n] = g_sg[i].hi; bda[n] = g_sg[i].bda; n++; }
-    if (n == max && n < g_nsg) VRED_ONCE("more than %d placed segments: raw global memory sees the first %d", max, max);
+    int n = 0, overflow = 0;
+    for (int i = 0; i < g_nsg; i++) if (g_sg[i].bda) {
+        if (n < max) { lo[n] = g_sg[i].lo; hi[n] = g_sg[i].hi; bda[n] = g_sg[i].bda; n++; }
+        else { overflow = 1; break; }
+    }
+    int n_phys = n;
+    if (!overflow && atomic_load_explicit(&g_va_max, memory_order_acquire) > atomic_load_explicit(&g_va_min, memory_order_acquire)) {
+        pthread_mutex_lock(&g_va_mu);
+        for (int k = 0; k < g_nva && !overflow; k++) {
+            uint64_t pa0 = g_va[k].pa, pa1 = pa0 + g_va[k].size;
+            int j = sg_find((uintptr_t)pa0); if (j < 0) j = 0;
+            for (; j < g_nsg && g_sg[j].lo < pa1; j++) {
+                if (g_sg[j].hi <= pa0 || !g_sg[j].bda) continue;
+                uint64_t lo_p = pa0 > g_sg[j].lo ? pa0 : g_sg[j].lo;
+                uint64_t hi_p = pa1 < g_sg[j].hi ? pa1 : g_sg[j].hi;
+                if (n < max) {
+                    lo[n] = g_va[k].va + (lo_p - pa0);
+                    hi[n] = g_va[k].va + (hi_p - pa0);
+                    bda[n] = g_sg[j].bda + (lo_p - g_sg[j].lo);
+                    n++;
+                } else { overflow = 1; break; }
+            }
+        }
+        pthread_mutex_unlock(&g_va_mu);
+    }
+    if (overflow) VRED_ONCE("more than %d placed segments: raw global memory sees the first %d", max, max);
     pthread_rwlock_unlock(&g_rw);
+    if (n > n_phys) {
+        for (int i = 1; i < n; i++) {
+            uint64_t l = lo[i], h = hi[i], b = bda[i]; int j = i - 1;
+            while (j >= 0 && lo[j] > l) { lo[j + 1] = lo[j]; hi[j + 1] = hi[j]; bda[j + 1] = bda[j]; j--; }
+            lo[j + 1] = l; hi[j + 1] = h; bda[j + 1] = b;
+        }
+    }
     return n;
 }
 
@@ -1004,6 +1147,17 @@ void mtl_pool_need(const void *addr, uint64_t len, const char *why) {
     if (!atomic_load_explicit(&g_nlazy, memory_order_relaxed)) return;
     uintptr_t a = (uintptr_t)addr, e = a + (len ? len : 1);
     if (e < a) e = UINTPTR_MAX;
+    if (a >= atomic_load_explicit(&g_va_min, memory_order_acquire) && a < atomic_load_explicit(&g_va_max, memory_order_acquire)) {
+        uint64_t cur = a;
+        while (cur < e) {
+            uint64_t pa = 0, vlo = 0, vhi = 0;
+            if (!va_translate(cur, &pa, &vlo, &vhi)) break;
+            uint64_t sub = vhi - cur; if (sub > e - cur) sub = e - cur;
+            mtl_pool_need((const void *)(uintptr_t)pa, sub, why);
+            cur += sub;
+        }
+        return;
+    }
     if (vka_addr(a, e - a, NULL, NULL, NULL)) return;   // placed already (the common case: one lookup, cached per thread)
     negent *ng = &t_neg[(a >> 16) & (NNEG - 1)];
     uint64_t gen = atomic_load_explicit(&g_lzgen, memory_order_acquire);
