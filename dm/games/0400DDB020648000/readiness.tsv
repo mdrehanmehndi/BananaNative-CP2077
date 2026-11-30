@@ -1,0 +1,15 @@
+# What this game needs of an Android phone, for the launcher's readiness check (android/README.md "Readiness check"; the format in dm/games/README.md "Readiness rows").
+# A status row also marks the game as supported on Android: gradle.properties' nxGames builds every such profile into the APK (dm/tools/tests/test_android_games.py).
+
+# Bring-up on Android: the host compiles and loads; full bring-up (title screen, gameplay) has not been validated on Android hardware.
+status	bring-up
+
+# Memory: the game keeps ~6-8 GB resident while playing on the Mac; require at least a phone with ~12 GB RAM
+required	ram_gib	10	Memory: the game keeps 6-8 GB in use while playing, which a phone with less than about 12 GB cannot give it
+degraded	ram_gib	14	Memory: tested on a 16 GB phone only; with less, Android may stop the game when memory runs short
+
+# The shader library's needs (android/SHADERS.md)
+required	feature.shaderStorageImageWriteWithoutFormat	1	Storage image writes without a format: most of the game's compute and effect shaders use them
+required	feature.shaderStorageImageReadWithoutFormat	1	Storage image reads without a format: some of the game's shaders use them
+degraded	feature.bufferDeviceAddress	1	Buffer device addresses: some of the game's shaders read memory through them
+degraded	feature.shaderInt64	1	64-bit integers in shaders: some of the game's shaders use them
