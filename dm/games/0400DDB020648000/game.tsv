@@ -12,6 +12,7 @@ app_category	public.app-category.games
 # ---- Versions ----
 # the display version is not in the dump; the update's version stands in for it
 build	v262144	v262144	main=afd670b6ba27b9e68d268e601bf91acd	sdk=9991a23dba542324e4c5473e4fb07f15
+build	v393216	v393216	main=5a8454fd8aafc9c9b99500f1ac16040b
 package	v262144
 shader_versions	v262144
 
