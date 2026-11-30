@@ -23,9 +23,9 @@ romfs_marker	archive/emporium/ep1/ep1_3_nightcity_gi.archive
 zip_store	.archive:.bin:.cache:.nro:.redscripts:.metallib
 
 # ---- Memory ----
-# the NPDM declares 64 MB of system resource (virtual address memory) and main never sets a heap: a 5 GB block with a 4.375 GB alias region, where the game maps its memory itself (Mac uses the Switch 2 128 GB reservation)
-mem_reserve	0x140000000
-mem_alias	0x118000000
+# the NPDM declares 64 MB of system resource (virtual address memory) and main never sets a heap: guest alias regions reach +38.66 GB, so 64 GB alias (0x1000000000) fits in Android's 39-bit VA (at 0x4000000000..0x5028000000) with MAP_NORESERVE
+mem_reserve	0x1028000000
+mem_alias	0x1000000000
 mem_stack	0x10000000
 # the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
 app_pool	0x240000000
