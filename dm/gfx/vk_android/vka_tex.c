@@ -1293,6 +1293,11 @@ static unsigned redirty_ids(vka_img *im) {   // the texture IDs registered with 
     for (int id = 1; id < g_ntreg; id++) { if (!g_treg[id].t.serial) continue; smap_ent *e = map_get(g_treg[id].t.serial); if (e && e->im == im) { dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, 1 << 20, id); nid++; } }
     return nid;
 }
+static _Thread_local int g_in_write_tex;
+static void redirty_serial(uint64_t serial) {   // texture IDs registered with serial, written again at this submission (caller holds g_tmu)
+    if (!serial) return;
+    for (int id = 1; id < g_ntreg; id++) if (g_treg[id].t.serial == serial) dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, 1 << 20, id);
+}
 static int img_rebase(vka_img *im, uint32_t base, VkCommandBuffer cb) {
     tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem; t.pool = (pool_t *)im->vpool;   // (the pool: a sparse residency image again)
     if (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;   // (made with storage use, or upgraded to it: its storage use and learned formats stay)
@@ -2004,6 +2009,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     }
     if (im) { im->last_frame = vka_frame(); im->last_fence = vka_fence_last(); }
     map_put(t->serial, im);
+    if (im && !g_in_write_tex) redirty_serial(t->serial);
     pthread_mutex_unlock(&g_tmu);
     if (throttle) vka_up_throttle();
     return im;
@@ -2798,6 +2804,7 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     treg_ent ent = g_treg[id], *e = &ent;
     int nw = 0;
     if (vka_tex_id_is_buffer(id)) {
+        if (g_ntbuf_slots && id >= (int)g_ntbuf_slots) VRED_ONCE("tbuf ID %d beyond tbuf_pool table (%u)", id, g_ntbuf_slots);
         if (g_ntbuf_slots && id > 0 && id < (int)g_ntbuf_slots && !treg_dead(id, e)) {
             pthread_mutex_unlock(&g_tmu);
             VkBufferView bv = vka_tbuf_view(id, 1);
@@ -2813,7 +2820,7 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     }
     if (e->img && VKA_ENV("DM_VK_IMG_UPGRADE", 1)) e->t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
     int ounce = dm_sdk_ounce();
-    int ounce_target = ounce && !e->img && !(e->t.d.flags & NVN_TEXTURE_FLAGS_SPARSE) && (e->t.d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE));
+    int ounce_target = ounce && !e->img && !(e->t.d.flags & NVN_TEXTURE_FLAGS_SPARSE) && (e->t.d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY));
     int want = g_pfb_st && (g_pfb_st[id] & PFB_WANT), eager = want || e->img || ounce_target || VKA_ENV("DM_VK_EAGER_TEX", 0);
     if (want) g_pfb_st[id] &= (uint8_t)~PFB_WANT;
     vka_img *im = NULL;
@@ -2821,7 +2828,9 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
         pthread_mutex_unlock(&g_tmu);
         nvn_pool_use(1);
         g_first_sampled = !e->img;
+        g_in_write_tex = 1;
         im = treg_dead(id, e) ? NULL : vka_tex_get(&e->t, cb);
+        g_in_write_tex = 0;
         g_first_sampled = 0;
         nvn_pool_use(0);
         if (im) { pthread_mutex_lock(&g_tmu); im->holds++; pthread_mutex_unlock(&g_tmu); }
@@ -2838,6 +2847,8 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     VkImageView view = !dead ? view_of(e, im, -1, e->img ? 1 : 0, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     if (!view) view = g_null_view;
     uint64_t ser = view != g_null_view && im ? im->serial : 0;
+    if (!dead && ounce && !e->img && g_nimg_slots && id >= (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT))
+        VRED_ONCE("ounce image ID %d beyond img_pool table (%u)", id, g_nimg_slots);
     VkImageView iv = (!dead && ounce && !e->img && g_nimg_slots && id > 0 && id < (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT))
                      ? view_of(e, im, -1, 1, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     pthread_mutex_lock(&g_tmu);
