@@ -2840,8 +2840,8 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
         if (im) im->holds++;
         pthread_mutex_unlock(&g_tmu);
     }
-    if (im && (e->img || (ounce && !im->track && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT))) && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }
-    if (im && e->img && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, VK_FORMAT_UNDEFINED); pthread_mutex_unlock(&g_tmu); }
+    if (im && (e->img || (ounce && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT))) && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }
+    if (im && (e->img || (ounce && (want || ounce_target) && !im->rs && im->samples == 1 && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT)) && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, VK_FORMAT_UNDEFINED); pthread_mutex_unlock(&g_tmu); }
     if (im && e->img) { VkFormat need = img_view_learn(e, im); if (need) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); } }
     int dead = !im || treg_dead(id, e);
     VkImageView view = !dead ? view_of(e, im, -1, e->img ? 1 : 0, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
@@ -2849,7 +2849,8 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     uint64_t ser = view != g_null_view && im ? im->serial : 0;
     if (!dead && ounce && !e->img && g_nimg_slots && id >= (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT))
         VRED_ONCE("ounce image ID %d beyond img_pool table (%u)", id, g_nimg_slots);
-    VkImageView iv = (!dead && ounce && !e->img && g_nimg_slots && id > 0 && id < (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT))
+    VkImageView iv = (!dead && ounce && !e->img && g_nimg_slots && id > 0 && id < (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT)
+                      && !im->m.z && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples == 1 && (feats(view_fmt(e, im).vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
                      ? view_of(e, im, -1, 1, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     pthread_mutex_lock(&g_tmu);
     if (g_pfb_st && !e->img) {
