@@ -495,21 +495,6 @@ static void rt_range(const vka_img *im, const view_t *v, int has_v, uint32_t *lv
 // not drawn into, as before, logged. DM_VK_BC_RT=0: none (the earlier behaviour)
 static int bc_fmt(const vka_fmt *f) { return f->bw > 1 || f->bh > 1; }   // (vka_tex.c compressed)
 static struct { int fmt; uint32_t w, h, nl; tex_t t; } g_bcsh[16]; static int g_nbcsh;   // (the recording thread only)
-static int g_depth_snap_want;
-static struct { int fmt; uint32_t w, h, nl, lv, smp; tex_t t; } g_dsh[8]; static int g_ndsh;
-static vka_img *depth_shadow(const vka_img *im) {
-    int fmt = (int)im->d.format; uint32_t w = im->w, h = im->h, nl = im->layers, lv = im->levels, smp = im->samples;
-    int k = 0; while (k < g_ndsh && !(g_dsh[k].fmt == fmt && g_dsh[k].w == w && g_dsh[k].h == h && g_dsh[k].nl == nl && g_dsh[k].lv == lv && g_dsh[k].smp == smp)) k++;
-    if (k == g_ndsh) {
-        if (k == 8) { VRED_ONCE("depth feedback shadow: more than 8 shapes"); return NULL; }
-        tex_t *t = &g_dsh[k].t; memset(t, 0, sizeof *t);
-        t->d.target = im->d.target; t->d.format = (uint32_t)fmt; t->d.width = w; t->d.height = h; t->d.depth = im->depth; t->d.levels = lv; t->d.samples = smp;
-        nvn_tex_layout(&t->d, &t->L); t->serial = nvn_new_serial();
-        g_dsh[k].fmt = fmt; g_dsh[k].w = w; g_dsh[k].h = h; g_dsh[k].nl = nl; g_dsh[k].lv = lv; g_dsh[k].smp = smp; g_ndsh++;
-        VLOG("depth feedback shadow: %ux%u x%u levels %u samples %u in NVN format %#x (serial %llu)", w, h, nl, lv, smp, (unsigned)fmt, (unsigned long long)t->serial);
-    }
-    return vka_tex_get(&g_dsh[k].t, g_cb);
-}
 static vka_img *bcrt_shadow(int fmt, uint32_t w, uint32_t h, uint32_t nl) {
     int k = 0; while (k < g_nbcsh && !(g_bcsh[k].fmt == fmt && g_bcsh[k].w == w && g_bcsh[k].h == h && g_bcsh[k].nl == nl)) k++;
     if (k == g_nbcsh) {
@@ -592,7 +577,6 @@ static void pass_redrawn(vka_img *const *im, int n) {
 }
 // Opens the pass over the bound targets: 0 = it cannot (no target can be an attachment), logged
 static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const vka_dstate *d) {
-    int snap_want = g_depth_snap_want; g_depth_snap_want = 0;
     if (R.on) { if (!g_pass_keep || (rt_same(rt, has_rt, &R.rt, R.has_rt) && rp_area_fits(sc, has_sc, d, rt, has_rt))) return 1; vka_rp_end(); }   // a new SET_RT of other targets ends the pass at its first draw (exec does not)   // a new SET_RT of other targets ends the pass at its first draw (exec does not)
     if (vka_ind_split()) { void vka_part_split(void); vka_part_split(); }   // DM_VK_IND_PEEK=4: the work before this pass in a part of its own (ind_peek)
     if (PC.n && !rt_same(rt, has_rt, &PC.rt, 1)) pc_flush();                             // clears of other targets: done before
@@ -640,30 +624,17 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         if (im && im->f.kind >= 3 && (im->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) && (!samples || im->samples == samples)) {
             uint32_t lv, l0, nl; rt_range(im, &rt->dview, rt->has_dview, &lv, &l0, &nl);
             if (lv < im->levels && nl) vka_tex_own(im, g_cb);
-            vka_img *att_im = im; int snapped = 0;
-            if (snap_want && !PC.n && lv < im->levels && nl && im->inited) {
-                vka_img *sh_d = depth_shadow(im);
-                if (sh_d && (sh_d->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
-                    vka_tex_own(sh_d, g_cb);
-                    uint32_t cw = im->w >> lv ? im->w >> lv : 1, ch = im->h >> lv ? im->h >> lv : 1;
-                    VkImageCopy dc = {{im->aspect, lv, l0, nl}, {0, 0, 0}, {im->aspect, lv, l0, nl}, {0, 0, 0}, {cw, ch, 1}};
-                    vka_barrier(g_cb);
-                    vk.vkCmdCopyImage(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, sh_d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &dc);
-                    vka_barrier(g_cb);
-                    att_im = sh_d; snapped = 1;
-                }
-            }
-            VkImageView v = lv < att_im->levels && nl ? vka_view(att_im, att_im->f.vk, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, att_im->aspect, lv, 1, l0, nl, NULL) : VK_NULL_HANDLE;
+            VkImageView v = lv < im->levels && nl ? vka_view(im, im->f.vk, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, im->aspect, lv, 1, l0, nl, NULL) : VK_NULL_HANDLE;
             if (v) {
-                da = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = v, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = snapped ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE};
-                if (att_im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) { dp = &da; R.df = att_im->f.vk; }
-                if (att_im->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) { sp = &da; R.sf = att_im->f.vk; }
-                samples = att_im->samples; fb_im[nfb] = att_im; fb_lv[nfb++] = lv; s_im[8] = att_im; s_lv[8] = lv; s_nl[8] = nl;
-                uint32_t lw = att_im->w >> lv ? att_im->w >> lv : 1, lh = att_im->h >> lv ? att_im->h >> lv : 1;
+                da = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = v, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+                if (im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) { dp = &da; R.df = im->f.vk; }
+                if (im->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) { sp = &da; R.sf = im->f.vk; }
+                samples = im->samples; fb_im[nfb] = im; fb_lv[nfb++] = lv; s_im[8] = im; s_lv[8] = lv; s_nl[8] = nl;
+                uint32_t lw = im->w >> lv ? im->w >> lv : 1, lh = im->h >> lv ? im->h >> lv : 1;
                 R.dnl = nl; R.dext = (VkExtent2D){lw, lh};
-                rt_peek("depth", 0, rt->depth, att_im, lv, l0, nl);
+                rt_peek("depth", 0, rt->depth, im, lv, l0, nl);
                 if (lw < w) w = lw; if (lh < h) h = lh; if (nl < layers) layers = nl;
-                if (!snapped) vka_img_written(im);
+                vka_img_written(im);
             }
         } else if (im) VRED_ONCE("depth target (format %#x) cannot be a Vulkan depth attachment: drawn without depth", rt->depth->d.format);
     }
@@ -2222,7 +2193,20 @@ void vka_ind_check(void) {
 }
 static int ind_peek(vka_shader *const *sh, uint64_t ind, uint64_t mdi, uint32_t mdi_n, uint32_t mdi_st, int indexed) {
     int mode = (int)VKA_ENV("DM_VK_IND_PEEK", 0);
-    if (!mode || !ind) return 0;
+    if (!ind) return 0;
+    if (!mode) {
+        const volatile uint32_t *w = (const volatile uint32_t *)(uintptr_t)ind;
+        uint32_t cnt = w[0], inst = w[1], n = mdi_n && mdi ? *(const volatile uint32_t *)(uintptr_t)mdi : 1;
+        if ((uint64_t)cnt * inst > 50000000ull || inst > 1000000u || (mdi_n && n > mdi_n)) {
+            static _Atomic int guard_lines;
+            if (atomic_fetch_add(&guard_lines, 1) < 8)
+                VRED("ind guard: skipping corrupt %s indirect at %#llx: count %u instances %u (vs %016llx ps %016llx)",
+                     indexed ? "indexed" : "plain", (unsigned long long)ind, cnt, inst,
+                     (unsigned long long)(sh[0] ? sh[0]->key : 0), (unsigned long long)(sh[1] ? sh[1]->key : 0));
+            return 1;
+        }
+        return 0;
+    }
     if (mode == 4) { if (g_nindq < INDQ) g_indq[g_nindq++] = (typeof(g_indq[0])){ind, sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0, (uint8_t)indexed}; return 0; }
     static _Atomic int lines, big_lines;
     const volatile uint32_t *w = (const volatile uint32_t *)(uintptr_t)ind;
@@ -2622,9 +2606,6 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         int on = R.on; vka_rp_end(); (void)on;
         vka_nan_inputs(g_cb, ims, bs, ts, m, tstats);
     }
-    { int dsnap_env = VKA_ENV("DM_VK_DEPTH_SNAP", 1);
-      int d_ro = !d->ds.dw && (!d->ds.st || (!d->st_wmask[0] && !d->st_wmask[1]));
-      g_depth_snap_want = dsnap_env && d_ro && (dsnap_env >= 2 || depth_sampled(sh, d)); }
     if (!rp_begin(rt, has_rt, sc, has_sc, d)) { g_skipped++; return; }
     if ((R.df || R.sf) && !R.dread && depth_sampled(sh, d)) R.dread = 1;
     if (!R.swrite && draw_writes(sh, d)) R.swrite = 1;   // (a game barrier in this pass from now on ends it: vka_rp_game_barrier)
