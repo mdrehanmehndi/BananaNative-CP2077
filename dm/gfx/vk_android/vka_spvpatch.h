@@ -48,6 +48,7 @@ uint32_t *vka_spv_pool_fb(const uint32_t *w, size_t nw, uint32_t set, uint32_t t
 uint32_t *vka_spv_input_remap(const uint32_t *w, size_t nw, uint64_t map, size_t *out_nw, uint32_t *moved, uint32_t *consts, char *err, size_t errn);
 
 // Integer accesses through the bindless texture/image pools (vka_spvpatch.c vka_spv_pool_int_retype): retypes OpImageFetch / OpImageRead whose texels are only
-// bit-cast to integer, and OpImageWrite whose texels are bit-cast from integer, to use a uint32 alias of the pool variable at the same (set, binding).
+// bit-cast to integer, and OpImageWrite whose texels are bit-cast from integer, to use a uint32 pool variable: retyped tex_binding reads use `utex_binding`
+// (mirroring tex_binding so float and uint32 pool OpVariables never alias the same binding), while img_binding accesses stay on img_binding.
 // NULL with empty err when no integer pool site is found
-uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_binding, uint32_t img_binding, size_t *out_nw, int *sites, char *err, size_t errn);
+uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_binding, uint32_t img_binding, uint32_t utex_binding, size_t *out_nw, int *sites, char *err, size_t errn);

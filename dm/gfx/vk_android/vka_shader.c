@@ -426,7 +426,7 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
     }
     if (w && e) {
         size_t on = 0; int ns = 0; char e2[160] = "";
-        uint32_t *o = vka_spv_pool_int_retype(w, *nb / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, DMSH_VK_POOL_IMG_BINDING, &on, &ns, e2, sizeof e2);
+        uint32_t *o = vka_spv_pool_int_retype(w, *nb / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, DMSH_VK_POOL_IMG_BINDING, VKA_POOL_UTEX_BINDING, &on, &ns, e2, sizeof e2);
         if (o) {
             free(w); w = o; *nb = on * 4;
             static _Atomic uint64_t nmod, nsites;

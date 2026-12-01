@@ -1440,8 +1440,9 @@ fail:
 // vka_spv_pool_int_retype: bindless pool integer accesses. The translator declares every bindless pool variable at (set, tex_binding) and (set, img_binding) as
 // float OpTypeImage, even when a shader reads/writes UINT textures (R8_UINT, R16_UINT, R32_UINT, R16G16_UINT) and immediately bit-casts the texels to/from integer
 // (e.g. Cyberpunk 2077's clustered light grids, light-channel masks, and G-buffer material IDs). Retypes each such OpImageFetch / OpImageRead / OpImageWrite to go
-// through a uint32 alias of the pool variable at the same (set, binding), leaving all float accesses untouched.
-uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_binding, uint32_t img_binding, size_t *out_nw, int *sites, char *err, size_t errn) {
+// through a uint32 pool variable: tex_binding reads move to (set, utex_binding) so float and uint32 pool OpVariables never alias the same binding, while img_binding
+// accesses stay at (set, img_binding).
+uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_binding, uint32_t img_binding, uint32_t utex_binding, size_t *out_nw, int *sites, char *err, size_t errn) {
 #define FAIL(...) do { if (errn) snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
     int s0 = 0; if (!sites) sites = &s0; *sites = 0; if (errn) err[0] = 0;
     if (nw < 5 || w[0] != 0x07230203) { if (errn) snprintf(err, errn, "not SPIR-V"); return NULL; }
@@ -1644,8 +1645,9 @@ uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, ui
         }
         if (i == first_annot) {
             for (int k = 0; k < npv; k++) if (pv[k].used) {
+                uint32_t out_bind = pv[k].bind == tex_binding ? utex_binding : pv[k].bind;
                 uint32_t d[] = {4u << 16 | OpDecorate, pv[k].u_var, PI_DecDescriptorSet, set,
-                                4u << 16 | OpDecorate, pv[k].u_var, PI_DecBinding, pv[k].bind};
+                                4u << 16 | OpDecorate, pv[k].u_var, PI_DecBinding, out_bind};
                 if (!put_n(&o, d, 8)) FAIL("out of memory");
                 uint32_t f = dflags[pv[k].vid];
                 static const uint32_t fm[5][2] = {{2, PI_DecNonWritable}, {4, PI_DecNonReadable}, {8, PI_DecCoherent}, {16, PI_DecRestrict}, {32, PI_DecVolatile}};
