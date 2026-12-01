@@ -424,6 +424,19 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
         if (o) { free(w); w = o; *nb = on * 4; }
         else if (e2[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("pixel shader %016llx: per-primitive inputs not made flat (%s): its pipelines are refused", (unsigned long long)e->key, e2); }
     }
+    if (w && e) {
+        size_t on = 0; int ns = 0; char e2[160] = "";
+        uint32_t *o = vka_spv_pool_int_retype(w, *nb / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, DMSH_VK_POOL_IMG_BINDING, &on, &ns, e2, sizeof e2);
+        if (o) {
+            free(w); w = o; *nb = on * 4;
+            static _Atomic uint64_t nmod, nsites;
+            uint64_t nm = atomic_fetch_add(&nmod, 1) + 1; atomic_fetch_add(&nsites, (uint64_t)ns);
+            if (nm <= 8 || !(nm & (nm - 1)))
+                VLOG("pool integer retype: %llu modules retyped (%llu sites; last %016llx, %d sites)", (unsigned long long)nm, (unsigned long long)atomic_load(&nsites), (unsigned long long)e->key, ns);
+        } else if (e2[0]) {
+            static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx: pool integer retype failed (%s)", (unsigned long long)e->key, e2);
+        }
+    }
     return w;
 }
 static VkShaderModule spv_module_(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn, uint8_t *fcomp) {

@@ -1436,3 +1436,277 @@ fail:
     free(loc); free(ptr_sc); free(ptr_to); free(var_ty); free(kind); free(o.w);
     return NULL;
 }
+
+// vka_spv_pool_int_retype: bindless pool integer accesses. The translator declares every bindless pool variable at (set, tex_binding) and (set, img_binding) as
+// float OpTypeImage, even when a shader reads/writes UINT textures (R8_UINT, R16_UINT, R32_UINT, R16G16_UINT) and immediately bit-casts the texels to/from integer
+// (e.g. Cyberpunk 2077's clustered light grids, light-channel masks, and G-buffer material IDs). Retypes each such OpImageFetch / OpImageRead / OpImageWrite to go
+// through a uint32 alias of the pool variable at the same (set, binding), leaving all float accesses untouched.
+uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_binding, uint32_t img_binding, size_t *out_nw, int *sites, char *err, size_t errn) {
+#define FAIL(...) do { if (errn) snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    int s0 = 0; if (!sites) sites = &s0; *sites = 0; if (errn) err[0] = 0;
+    if (nw < 5 || w[0] != 0x07230203) { if (errn) snprintf(err, errn, "not SPIR-V"); return NULL; }
+    enum { PI_OpImage = 100, PI_OpSampledImage = 86, PI_OpImageFetch = 95, PI_OpImageRead = 98, PI_OpImageWrite = 99,
+           PI_OpTypeImage = 25, PI_OpTypeArray = 28, PI_OpTypeRuntimeArray = 29, PI_OpConstant = 43, PI_OpConstantNull = 46,
+           PI_OpVectorShuffle = 79, PI_OpCompositeConstruct = 80, PI_OpCompositeExtract = 81,
+           PI_DecNonUniform = 5300, PI_DecDescriptorSet = 34, PI_DecBinding = 33,
+           PI_DecRestrict = 19, PI_DecCoherent = 22, PI_DecVolatile = 23, PI_DecNonWritable = 24, PI_DecNonReadable = 25,
+           PI_SCUniformConstant = 0, PI_MAX_PV = 16, PI_MAX_SITES = 256 };
+    uint32_t bound = w[3], ver = w[1];
+    uint32_t *dset = NULL, *dbind = NULL, *dflags = NULL, *ptr_sc = NULL, *ptr_to = NULL;
+    uint32_t *arr_el = NULL, *arr_ln = NULL, *rt = NULL, *ac_pv = NULL, *ac_idx = NULL, *img_ac = NULL, *si_img = NULL;
+    uint32_t *fetch_own = NULL;
+    uint8_t *is_int = NULL, *is_zero_f = NULL, *from_int = NULL, *int_texel = NULL, *is_img = NULL;
+    uint32_t (*img_f)[7] = NULL;
+    vec_t o = {0};
+
+    dset = calloc(bound, 4); dbind = calloc(bound, 4); dflags = calloc(bound, 4);
+    ptr_sc = calloc(bound, 4); ptr_to = calloc(bound, 4); arr_el = calloc(bound, 4); arr_ln = calloc(bound, 4);
+    rt = calloc(bound, 4); ac_pv = calloc(bound, 4); ac_idx = calloc(bound, 4); img_ac = calloc(bound, 4); si_img = calloc(bound, 4);
+    fetch_own = calloc(bound, 4);
+    is_int = calloc(bound, 1); is_zero_f = calloc(bound, 1); from_int = calloc(bound, 1); int_texel = calloc(bound, 1); is_img = calloc(bound, 1);
+    img_f = calloc(bound, sizeof *img_f);
+    if (!dset || !dbind || !dflags || !ptr_sc || !ptr_to || !arr_el || !arr_ln || !rt || !ac_pv || !ac_idx || !img_ac || !si_img || !fetch_own || !is_int || !is_zero_f || !from_int || !int_texel || !is_img || !img_f)
+        FAIL("out of memory");
+    for (uint32_t i = 0; i < bound; i++) dset[i] = dbind[i] = ~0u;
+
+    uint32_t t_f32 = 0, t_u32 = 0, t_v4f = 0, t_v4u = 0;
+    size_t first_annot = nw, first_fn = nw;
+    struct { uint32_t vid, bind, img_ty, arr_ty, arr_len, u_img, u_arr, u_parr, u_pimg, u_var; int used; } pv[PI_MAX_PV];
+    int npv = 0;
+
+    // Pass 1: types, decorations, global pool variables, constants
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+        if ((op == OpDecorate || op == OpMemberDecorate || op == OpDecorateId || op == OpDecorateString || op == OpMemberDecorateString) && first_annot == nw) first_annot = i;
+        if (op == OpFunction && first_fn == nw) { first_fn = i; break; }
+        if (op == OpDecorate && len >= 3 && w[i + 1] < bound) {
+            uint32_t id = w[i + 1], dec = w[i + 2];
+            if (dec == PI_DecDescriptorSet && len >= 4) dset[id] = w[i + 3];
+            else if (dec == PI_DecBinding && len >= 4) dbind[id] = w[i + 3];
+            else if (dec == PI_DecNonUniform) dflags[id] |= 1u;
+            else if (dec == PI_DecNonWritable) dflags[id] |= 2u;
+            else if (dec == PI_DecNonReadable) dflags[id] |= 4u;
+            else if (dec == PI_DecCoherent) dflags[id] |= 8u;
+            else if (dec == PI_DecRestrict) dflags[id] |= 16u;
+            else if (dec == PI_DecVolatile) dflags[id] |= 32u;
+        } else if (op == OpTypeFloat && len >= 3 && w[i + 1] < bound && w[i + 2] == 32 && !t_f32) {
+            t_f32 = w[i + 1];
+        } else if (op == OpTypeInt && len >= 4 && w[i + 1] < bound) {
+            is_int[w[i + 1]] = 1;
+            if (w[i + 2] == 32 && w[i + 3] == 0 && !t_u32) t_u32 = w[i + 1];
+        } else if (op == OpTypeVector && len >= 4 && w[i + 1] < bound) {
+            if (w[i + 2] < bound && is_int[w[i + 2]]) is_int[w[i + 1]] = 1;
+            if (w[i + 3] == 4) {
+                if (t_f32 && w[i + 2] == t_f32 && !t_v4f) t_v4f = w[i + 1];
+                if (t_u32 && w[i + 2] == t_u32 && !t_v4u) t_v4u = w[i + 1];
+            }
+        } else if (op == PI_OpTypeImage && len >= 9 && w[i + 1] < bound) {
+            is_img[w[i + 1]] = 1;
+            for (int k = 0; k < 7; k++) img_f[w[i + 1]][k] = w[i + 2 + k];
+        } else if (op == PI_OpTypeArray && len >= 4 && w[i + 1] < bound) {
+            arr_el[w[i + 1]] = w[i + 2]; arr_ln[w[i + 1]] = w[i + 3];
+        } else if (op == PI_OpTypeRuntimeArray && len >= 3 && w[i + 1] < bound) {
+            arr_el[w[i + 1]] = w[i + 2]; arr_ln[w[i + 1]] = 0;
+        } else if (op == OpTypePointer && len >= 4 && w[i + 1] < bound) {
+            ptr_sc[w[i + 1]] = w[i + 2] + 1; ptr_to[w[i + 1]] = w[i + 3];
+        } else if (op == PI_OpConstant && len >= 4 && w[i + 2] < bound) {
+            rt[w[i + 2]] = w[i + 1];
+            if (t_f32 && w[i + 1] == t_f32 && (w[i + 3] == 0u || w[i + 3] == 0x80000000u)) is_zero_f[w[i + 2]] = 1;
+        } else if (op == PI_OpConstantNull && len >= 3 && w[i + 2] < bound) {
+            rt[w[i + 2]] = w[i + 1];
+            if (w[i + 1] == t_f32 || w[i + 1] == t_v4f) is_zero_f[w[i + 2]] = 1;
+        } else if (op == OpVariable && len >= 4 && w[i + 2] < bound && w[i + 3] == PI_SCUniformConstant) {
+            uint32_t vid = w[i + 2], pty = w[i + 1];
+            rt[vid] = pty;
+            if (dset[vid] == set && (dbind[vid] == tex_binding || dbind[vid] == img_binding) && pty < bound) {
+                uint32_t at = ptr_to[pty];
+                if (at < bound && arr_el[at] < bound && is_img[arr_el[at]]) {
+                    uint32_t it = arr_el[at];
+                    if (t_f32 && img_f[it][0] == t_f32 && img_f[it][2] != 1 && npv < PI_MAX_PV) {
+                        pv[npv].vid = vid; pv[npv].bind = dbind[vid]; pv[npv].img_ty = it;
+                        pv[npv].arr_ty = at; pv[npv].arr_len = arr_ln[at];
+                        pv[npv].u_img = pv[npv].u_arr = pv[npv].u_parr = pv[npv].u_pimg = pv[npv].u_var = 0;
+                        pv[npv].used = 0;
+                        npv++;
+                    }
+                }
+            }
+        }
+        i += len;
+    }
+    if (!npv || !t_f32 || !t_v4f || first_fn == nw) goto none;
+
+    // Pass 2a: trace pool accesses, image handles, integer bitcasts, and candidate fetch/read/write sites
+    struct { size_t off; uint32_t op, pv, idx, ac, img_ld, p_id, l_id, u_id; int int_u, nonint_u, retype; } st[PI_MAX_SITES];
+    int nst = 0;
+
+    for (size_t i = first_fn; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+        if (op != OpStore && op != PI_OpImageWrite && op != OpFunction && op != OpLabel && len >= 3 && w[i + 1] < bound && w[i + 2] < bound) {
+            // Record result type for instructions with a result ID (skip terminators / control ops without result)
+            if (op != 246 && op != 247 && op != 249 && op != 250 && op != 251 && op != 252 && op != 253 && op != 254 && op != 255 && op != 224 && op != 225 && op != 56)
+                rt[w[i + 2]] = w[i + 1];
+        }
+        if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len == 5 && w[i + 2] < bound && w[i + 3] < bound) {
+            for (int k = 0; k < npv; k++) if (pv[k].vid == w[i + 3]) { ac_pv[w[i + 2]] = (uint32_t)(k + 1); ac_idx[w[i + 2]] = w[i + 4]; break; }
+        } else if (op == OpLoad && len >= 4 && w[i + 2] < bound && w[i + 3] < bound) {
+            if (ac_pv[w[i + 3]]) img_ac[w[i + 2]] = w[i + 3];
+        } else if (op == PI_OpSampledImage && len >= 5 && w[i + 2] < bound && w[i + 3] < bound) {
+            if (img_ac[w[i + 3]]) si_img[w[i + 2]] = w[i + 3];
+        } else if (op == PI_OpImage && len >= 4 && w[i + 2] < bound && w[i + 3] < bound) {
+            if (si_img[w[i + 3]]) img_ac[w[i + 2]] = img_ac[si_img[w[i + 3]]];
+        } else if (op == OpBitcast && len >= 4 && w[i + 2] < bound && w[i + 3] < bound) {
+            uint32_t dst_t = w[i + 1], src_t = rt[w[i + 3]];
+            if ((dst_t == t_f32 || dst_t == t_v4f) && src_t < bound && is_int[src_t]) from_int[w[i + 2]] = 1;
+            if (dst_t == t_v4f && src_t < bound && is_int[src_t]) int_texel[w[i + 2]] = 1;
+        } else if (op == PI_OpCompositeConstruct && len == 7 && w[i + 1] == t_v4f && w[i + 2] < bound) {
+            int any_i = 0, ok_i = 1;
+            for (int k = 0; k < 4; k++) {
+                uint32_t c = w[i + 3 + k];
+                if (c < bound && from_int[c]) any_i = 1;
+                else if (!(c < bound && is_zero_f[c])) ok_i = 0;
+            }
+            if (any_i && ok_i) int_texel[w[i + 2]] = 1;
+        } else if ((op == PI_OpImageFetch || op == PI_OpImageRead) && len >= 5 && w[i + 1] == t_v4f && w[i + 2] < bound && w[i + 3] < bound && img_ac[w[i + 3]]) {
+            if (nst < PI_MAX_SITES) {
+                uint32_t ac = img_ac[w[i + 3]];
+                st[nst] = (typeof(st[0])){i, op, ac_pv[ac] - 1, ac_idx[ac], ac, w[i + 3], 0, 0, 0, 0, 0, 0};
+                fetch_own[w[i + 2]] = (uint32_t)(nst + 1);
+                nst++;
+            }
+        } else if (op == PI_OpImageWrite && len >= 4 && w[i + 1] < bound && w[i + 3] < bound && img_ac[w[i + 1]]) {
+            if (int_texel[w[i + 3]] && nst < PI_MAX_SITES) {
+                uint32_t ac = img_ac[w[i + 1]];
+                st[nst] = (typeof(st[0])){i, op, ac_pv[ac] - 1, ac_idx[ac], ac, w[i + 1], 0, 0, 0, 1, 0, 1};
+                nst++;
+            }
+        } else if (op == PI_OpVectorShuffle && len >= 6 && w[i + 2] < bound && w[i + 3] < bound && w[i + 4] < bound) {
+            if (fetch_own[w[i + 3]] && fetch_own[w[i + 3]] == fetch_own[w[i + 4]]) fetch_own[w[i + 2]] = fetch_own[w[i + 3]];
+        } else if (op == PI_OpCompositeExtract && len >= 5 && w[i + 2] < bound && w[i + 3] < bound) {
+            if (fetch_own[w[i + 3]]) fetch_own[w[i + 2]] = fetch_own[w[i + 3]];
+        }
+        i += len;
+    }
+    if (!nst) goto none;
+
+    // Pass 2b: check every leaf use of each OpImageFetch / OpImageRead result
+    for (size_t i = first_fn; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        uint32_t first_op = (op == OpStore || op == PI_OpImageWrite || op == 249 || op == 250 || op == 251 || op == 254 || op == 224 || op == 225) ? 1 : 3;
+        if (op == OpLabel || op == OpFunction || op == 56 || op == 246 || op == 247 || op == 252 || op == 253 || op == 255) first_op = len;
+        for (uint32_t k = first_op; k < len; k++) {
+            uint32_t id = w[i + k];
+            if (id >= bound || !fetch_own[id]) continue;
+            // Skip literal operands of OpVectorShuffle (indices start at word 5) and OpCompositeExtract (indices start at word 4)
+            if (op == PI_OpVectorShuffle && k >= 5) continue;
+            if (op == PI_OpCompositeExtract && k >= 4) continue;
+            uint32_t s = fetch_own[id] - 1;
+            if (op == PI_OpVectorShuffle && w[i + 2] < bound && fetch_own[w[i + 2]] == s + 1) continue;
+            if (op == PI_OpCompositeExtract && w[i + 2] < bound && fetch_own[w[i + 2]] == s + 1) continue;
+            if (op == OpBitcast && k == 3 && w[i + 1] < bound && is_int[w[i + 1]]) st[s].int_u++;
+            else st[s].nonint_u++;
+        }
+        i += len;
+    }
+
+    int nretype = 0;
+    for (int s = 0; s < nst; s++) {
+        if (st[s].op == PI_OpImageWrite) { if (st[s].retype) { pv[st[s].pv].used = 1; nretype++; } }
+        else if (st[s].int_u > 0 && st[s].nonint_u == 0) { st[s].retype = 1; pv[st[s].pv].used = 1; nretype++; }
+    }
+    if (!nretype) goto none;
+
+    // Allocate new IDs
+    uint32_t nb = bound;
+    uint32_t mk_u32 = t_u32 ? 0 : nb++; if (!t_u32) t_u32 = mk_u32;
+    uint32_t mk_v4u = (t_v4u && !mk_u32) ? 0 : nb++; if (!t_v4u || mk_v4u) t_v4u = mk_v4u;
+    for (int k = 0; k < npv; k++) if (pv[k].used) {
+        pv[k].u_img = nb++; pv[k].u_arr = nb++; pv[k].u_parr = nb++; pv[k].u_pimg = nb++; pv[k].u_var = nb++;
+    }
+    for (int s = 0; s < nst; s++) if (st[s].retype) {
+        st[s].p_id = nb++; st[s].l_id = nb++; st[s].u_id = nb++;
+    }
+
+    // Pass 3: emit rewritten SPIR-V
+    if (first_annot > first_fn) first_annot = first_fn;
+    if (!put_n(&o, w, 5)) FAIL("out of memory");
+    o.w[3] = nb;
+    int cur_s = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (op == OpEntryPoint && ver >= 0x00010400) {
+            uint32_t add = 0; for (int k = 0; k < npv; k++) if (pv[k].used) add++;
+            if (!put(&o, ((len + add) << 16) | OpEntryPoint) || !put_n(&o, w + i + 1, len - 1)) FAIL("out of memory");
+            for (int k = 0; k < npv; k++) if (pv[k].used) if (!put(&o, pv[k].u_var)) FAIL("out of memory");
+            i += len; continue;
+        }
+        if (i == first_annot) {
+            for (int k = 0; k < npv; k++) if (pv[k].used) {
+                uint32_t d[] = {4u << 16 | OpDecorate, pv[k].u_var, PI_DecDescriptorSet, set,
+                                4u << 16 | OpDecorate, pv[k].u_var, PI_DecBinding, pv[k].bind};
+                if (!put_n(&o, d, 8)) FAIL("out of memory");
+                uint32_t f = dflags[pv[k].vid];
+                static const uint32_t fm[5][2] = {{2, PI_DecNonWritable}, {4, PI_DecNonReadable}, {8, PI_DecCoherent}, {16, PI_DecRestrict}, {32, PI_DecVolatile}};
+                for (int m = 0; m < 5; m++) if (f & fm[m][0]) { uint32_t x[] = {3u << 16 | OpDecorate, pv[k].u_var, fm[m][1]}; if (!put_n(&o, x, 3)) FAIL("out of memory"); }
+            }
+            for (int s = 0; s < nst; s++) if (st[s].retype) {
+                if (dflags[st[s].ac] & 1u) { uint32_t x[] = {3u << 16 | OpDecorate, st[s].p_id, PI_DecNonUniform}; if (!put_n(&o, x, 3)) FAIL("out of memory"); }
+                if (dflags[st[s].img_ld] & 1u) { uint32_t x[] = {3u << 16 | OpDecorate, st[s].l_id, PI_DecNonUniform}; if (!put_n(&o, x, 3)) FAIL("out of memory"); }
+            }
+        }
+        if (i == first_fn) {
+            if (mk_u32) { uint32_t x[] = {4u << 16 | OpTypeInt, mk_u32, 32, 0}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            if (mk_v4u) { uint32_t x[] = {4u << 16 | OpTypeVector, mk_v4u, t_u32, 4}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            for (int k = 0; k < npv; k++) if (pv[k].used) {
+                const uint32_t *f = img_f[pv[k].img_ty];
+                uint32_t ti[] = {9u << 16 | PI_OpTypeImage, pv[k].u_img, t_u32, f[1], f[2], f[3], f[4], f[5], f[6]};
+                if (!put_n(&o, ti, 9)) FAIL("out of memory");
+                if (pv[k].arr_len) { uint32_t ta[] = {4u << 16 | PI_OpTypeArray, pv[k].u_arr, pv[k].u_img, pv[k].arr_len}; if (!put_n(&o, ta, 4)) FAIL("out of memory"); }
+                else { uint32_t ta[] = {3u << 16 | PI_OpTypeRuntimeArray, pv[k].u_arr, pv[k].u_img}; if (!put_n(&o, ta, 3)) FAIL("out of memory"); }
+                uint32_t tp[] = {4u << 16 | OpTypePointer, pv[k].u_parr, PI_SCUniformConstant, pv[k].u_arr,
+                                 4u << 16 | OpTypePointer, pv[k].u_pimg, PI_SCUniformConstant, pv[k].u_img,
+                                 4u << 16 | OpVariable, pv[k].u_parr, pv[k].u_var, PI_SCUniformConstant};
+                if (!put_n(&o, tp, 12)) FAIL("out of memory");
+            }
+        }
+        while (cur_s < nst && st[cur_s].off < i) cur_s++;
+        if (cur_s < nst && st[cur_s].off == i && st[cur_s].retype) {
+            uint32_t k = st[cur_s].pv;
+            uint32_t ac[] = {5u << 16 | OpAccessChain, pv[k].u_pimg, st[cur_s].p_id, pv[k].u_var, st[cur_s].idx,
+                             4u << 16 | OpLoad, pv[k].u_img, st[cur_s].l_id, st[cur_s].p_id};
+            if (!put_n(&o, ac, 9)) FAIL("out of memory");
+            if (op == PI_OpImageFetch || op == PI_OpImageRead) {
+                if (!put(&o, w[i]) || !put(&o, t_v4u) || !put(&o, st[cur_s].u_id) || !put(&o, st[cur_s].l_id) || !put_n(&o, w + i + 4, len - 4)) FAIL("out of memory");
+                uint32_t bc[] = {4u << 16 | OpBitcast, t_v4f, w[i + 2], st[cur_s].u_id};
+                if (!put_n(&o, bc, 4)) FAIL("out of memory");
+            } else {   // OpImageWrite
+                uint32_t bc[] = {4u << 16 | OpBitcast, t_v4u, st[cur_s].u_id, w[i + 3]};
+                if (!put_n(&o, bc, 4)) FAIL("out of memory");
+                if (!put(&o, w[i]) || !put(&o, st[cur_s].l_id) || !put(&o, w[i + 2]) || !put(&o, st[cur_s].u_id) || (len > 4 && !put_n(&o, w + i + 4, len - 4))) FAIL("out of memory");
+            }
+            cur_s++; i += len; continue;
+        }
+        if (!put_n(&o, w + i, len)) FAIL("out of memory");
+        i += len;
+    }
+
+    *sites = nretype; *out_nw = o.n;
+    free(dset); free(dbind); free(dflags); free(ptr_sc); free(ptr_to); free(arr_el); free(arr_ln);
+    free(rt); free(ac_pv); free(ac_idx); free(img_ac); free(si_img); free(fetch_own);
+    free(is_int); free(is_zero_f); free(from_int); free(int_texel); free(is_img); free(img_f);
+    return o.w;
+none:
+    free(dset); free(dbind); free(dflags); free(ptr_sc); free(ptr_to); free(arr_el); free(arr_ln);
+    free(rt); free(ac_pv); free(ac_idx); free(img_ac); free(si_img); free(fetch_own);
+    free(is_int); free(is_zero_f); free(from_int); free(int_texel); free(is_img); free(img_f);
+    return NULL;
+fail:
+    free(o.w);
+    free(dset); free(dbind); free(dflags); free(ptr_sc); free(ptr_to); free(arr_el); free(arr_ln);
+    free(rt); free(ac_pv); free(ac_idx); free(img_ac); free(si_img); free(fetch_own);
+    free(is_int); free(is_zero_f); free(from_int); free(int_texel); free(is_img); free(img_f);
+    return NULL;
+#undef FAIL
+}

@@ -2800,7 +2800,6 @@ static int treg_dead(int id, const treg_ent *e) {
     if (dead) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("texture ID %d (serial %llu, storage %p): its pool %p was finalized after the registration: null view", id, (unsigned long long)e->t.serial, (void *)e->t.mem, (const void *)e->t.pool); }
     return dead;
 }
-static VkFormat class_twin(VkFormat v, int cls);
 static int slot_put_locked(int b, int id, VkImageView v, uint64_t serial, int why);
 static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDescriptorImageInfo *ii, VkBufferView *bv_out) {   // caller holds g_tmu; returns 0..2 writes added
     treg_ent ent = g_treg[id], *e = &ent;
@@ -2846,31 +2845,14 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     if (im && (e->img || (ounce && (want || ounce_target) && !im->rs && im->samples == 1 && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT)) && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, VK_FORMAT_UNDEFINED); pthread_mutex_unlock(&g_tmu); }
     if (im && e->img) { VkFormat need = img_view_learn(e, im); if (need) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); } }
     int dead = !im || treg_dead(id, e);
-    VkFormat flt = VK_FORMAT_UNDEFINED;
-    if (!dead && VKA_ENV("DM_VK_POOL_FLOAT_VIEW", 1)) {
-        vka_fmt vf = view_fmt(e, im);
-        if (vf.kind == 1 || vf.kind == 2) {
-            flt = class_twin(vf.vk, 0);
-            if (flt) {
-                if (e->img || (ounce && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT))) {
-                    VkFormat need = img_view_learn_fmt(flt, im);
-                    if (need) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); }
-                }
-                static _Atomic int flt_log;
-                if (atomic_fetch_add(&flt_log, 1) < 16)
-                    VLOG("pool float view: ID %d serial %llu %ux%u x%u VkFormat %d -> %d (img=%d)", id, (unsigned long long)im->serial, im->w, im->h, im->layers, vf.vk, flt, e->img);
-            }
-        }
-    }
-    VkImageView view = !dead ? view_of(e, im, -1, e->img ? 1 : 0, flt) : VK_NULL_HANDLE;
+    VkImageView view = !dead ? view_of(e, im, -1, e->img ? 1 : 0, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     if (!view) view = g_null_view;
     uint64_t ser = view != g_null_view && im ? im->serial : 0;
     if (!dead && ounce && !e->img && g_nimg_slots && id >= (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT))
         VRED_ONCE("ounce image ID %d beyond img_pool table (%u)", id, g_nimg_slots);
-    VkFormat iv_fmt = flt ? flt : (!dead ? view_fmt(e, im).vk : VK_FORMAT_UNDEFINED);
     VkImageView iv = (!dead && ounce && !e->img && g_nimg_slots && id > 0 && id < (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT)
-                      && !im->m.z && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples == 1 && (feats(iv_fmt) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
-                     ? view_of(e, im, -1, 1, flt) : VK_NULL_HANDLE;
+                      && !im->m.z && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples == 1 && (feats(view_fmt(e, im).vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+                     ? view_of(e, im, -1, 1, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     pthread_mutex_lock(&g_tmu);
     if (g_pfb_st && !e->img) {
         if (view == g_null_view) g_pfb_st[id] |= PFB_NULL; else g_pfb_st[id] &= (uint8_t)~PFB_NULL;
