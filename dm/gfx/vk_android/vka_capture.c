@@ -506,6 +506,35 @@ static void cap_pools(uint32_t submit) {
     for (int i = 0; i < n; i++) { cap_padd a = {ps[i].lo, ps[i].hi - ps[i].lo}; cap_enc_addr(NULL, &a.mem, 0, 0); cap_buf_put(&bb, &a, sizeof a); }
     cap_put(&g_cap_w, CAP_PADD, submit, bb.p, bb.n, 0); cap_buf_free(&bb); free(ps);
 }
+static uint64_t g_cap_vp_gen;
+static void cap_vpool(uint32_t submit) {
+    int vka_cap_vpool(uint64_t *va, uint64_t *pa, uint64_t *size, int max);
+    uint64_t vka_mem_gen(void);
+    uint64_t gen = vka_mem_gen();
+    if (submit > 1 && gen == g_cap_vp_gen) return;
+    g_cap_vp_gen = gen;
+    int m = vka_cap_vpool(NULL, NULL, NULL, 0);
+    if (m <= 0) return;
+    m += 64;
+    uint64_t *va = malloc((size_t)m * 8), *pa = malloc((size_t)m * 8), *sz = malloc((size_t)m * 8);
+    if (!va || !pa || !sz) { free(va); free(pa); free(sz); return; }
+    int n = MIN(vka_cap_vpool(va, pa, sz, m), m);
+    cap_buf bb = {0};
+    for (int i = 0; i < n; i++) {
+        if (!sz[i]) continue;
+        int r = cap_reg_find(pa[i]);
+        if (r < 0 || g_cap_reg[r].lo + g_cap_reg[r].size < pa[i] + sz[i]) {
+            if (r < 0 && cap_reg_find(pa[i] + sz[i] - 1) < 0) cap_reg_add(pa[i], sz[i], 0);
+        }
+        uint64_t enc_pa = pa[i];
+        cap_enc_addr(NULL, &enc_pa, sz[i], 0);
+        if (!cap_is_addr(enc_pa)) continue;
+        cap_vpol v = {va[i], enc_pa, sz[i]};
+        cap_buf_put(&bb, &v, sizeof v);
+    }
+    if (bb.n) cap_put(&g_cap_w, CAP_VPOL, submit, bb.p, bb.n, 0);
+    cap_buf_free(&bb); free(va); free(pa); free(sz);
+}
 // A region's bytes go straight from guest memory to the file, after their hashes are taken: a write after the hash shows as a change at the next submit (no copy of up to
 // a whole pool in memory, which a phone running the game cannot spare)
 static void cap_put_region(uint32_t submit, const cap_regn *hh, const void *bytes) {
@@ -571,6 +600,7 @@ void nvn_cap_submit(int n, const uint64_t *h) {
         cap_head();
     }
     cap_pools(g_cap_cur_submit);
+    cap_vpool(g_cap_cur_submit);
     uint64_t t1 = now_ns(); cap_registries(g_cap_cur_submit);
     uint64_t t2 = now_ns(); nvn_hm_clear(&g_cap_seg, NULL); g_cap_nseg = 0;
     uint32_t *top = malloc((size_t)MAX(n, 1) * 4);

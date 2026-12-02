@@ -23,6 +23,7 @@ enum {
     CAP_STAT = CAP_TAG('S', 'T', 'A', 'T'),   // text: replay-layer state set outside records (texture pool size, origin, depth mode)
     CAP_REGN = CAP_TAG('R', 'E', 'G', 'N'),   // one memory region: cap_regn + its bytes
     CAP_PADD = CAP_TAG('P', 'A', 'D', 'D'),   // the replay layer's pool list (mtl_pool_add calls): cap_padd[]
+    CAP_VPOL = CAP_TAG('V', 'P', 'O', 'L'),   // virtual pool aliases (g_va): cap_vpol[]
     CAP_PDIF = CAP_TAG('P', 'D', 'I', 'F'),   // region bytes that changed before submit k: {u32 region, u32 0, u64 off, u64 len, bytes}...
     CAP_POBJ = CAP_TAG('P', 'O', 'B', 'J'),   // pool_t objects: cap_pobj[]
     CAP_TOBJ = CAP_TAG('T', 'O', 'B', 'J'),   // tex_t objects referenced by records: {u32 index, u32 0, tex_t (relocated)}...
@@ -59,6 +60,7 @@ static inline uint64_t cap_obj_index(uint64_t v) { return v & ((1ull << 56) - 1)
 // Chunk payloads
 typedef struct { uint32_t index, kind; uint64_t old_lo, size; } cap_regn;   // kind 0: pool storage, 1: memory a record points to outside the pools (deferred handles, event words)
 typedef struct { uint64_t mem, size; } cap_padd;                             // mem: CAP_ADDR
+typedef struct { uint64_t va, pa, size; } cap_vpol;                          // va: guest virtual pool address, pa: CAP_ADDR
 typedef struct { uint32_t index, flags; uint64_t mem, size; int32_t vmode, pad; } cap_pobj;
 // ok: bit i = stage i has a key; iface[s]: fingerprint of the bindings and vertex inputs the replay layer resolved for NVN stage s (0 = none), so a replay
 // whose translated shaders take other bindings than the records were made for stops (nvn_replay) instead of drawing with them

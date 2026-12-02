@@ -501,6 +501,8 @@ static vka_img *img_create(const tex_t *t, const vka_fmt *f, uint32_t base) {
         VRED("sparse texture serial %llu %ux%u format %#x: dense from level %u (levels %u-%u left out: the sparse address space is full)", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, b, base, b - 1); }
     return im;
 }
+static uint32_t g_nutex_slots;
+static VkFormat class_twin(VkFormat v, int cls);
 // res: a sparse residency image; *why (with res, on NULL): 1 = the sparse address space is full, 2 = refused otherwise (a dense one may be made), 3 = the format has no sparse
 // residency at this shape (a dense one may be made)
 static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int res, int *why, uint64_t *need) {
@@ -547,6 +549,11 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     im->fl = (vkfl){0};
     if (ubwc && f->kind <= 2) { VkFormat x[VKFL_MAX]; pthread_mutex_lock(&g_vlmu); im->fl.nx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE); pthread_mutex_unlock(&g_vlmu); for (int k = 0; k < im->fl.nx; k++) im->fl.x[k] = (uint32_t)x[k]; }   // learned view formats
     if (ubwc) im->fl.alt = (uint32_t)alt; else im->fl.any = f->kind <= 2;
+    if (ubwc && f->kind <= 2 && !compressed(f) && g_nutex_slots) {
+        VkFormat uf = class_twin(f->vk, 1);
+        if (uf && !vkfl_has(&im->fl, (uint32_t)f->vk, (uint32_t)uf) && im->fl.nx < VKFL_MAX)
+            im->fl.x[im->fl.nx++] = (uint32_t)uf;
+    }
     uint32_t fls[2 + VKFL_MAX]; int nfl = ubwc ? vkfl_entries(&im->fl, (uint32_t)f->vk, fls) : 0;   // (own format first, no UNDEFINED entry)
     VkImageFormatListCreateInfo fli = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = (uint32_t)nfl, .pViewFormats = (const VkFormat *)fls};
     VkImageCreateFlags fl = nfl || im->fl.any ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
@@ -2811,6 +2818,15 @@ static int treg_dead(int id, const treg_ent *e) {
     return dead;
 }
 static int slot_put_locked(int b, int id, VkImageView v, uint64_t serial, int why);
+static VkFormat class_twin(VkFormat v, int cls);
+// The uint32-compatible sampled view for VKA_POOL_UTEX_BINDING (Binding 4) when a shader reinterprets a non-integer texture as uint.
+static VkImageView utex_view(treg_ent *e, vka_img *im, VkImageView sv) {
+    if (!im || !sv || sv == g_null_view) return sv;
+    VkFormat uf = class_twin(view_fmt(e, im).vk, 1);
+    if (uf == VK_FORMAT_UNDEFINED) return sv;
+    VkImageView uv = view_of(e, im, -1, 0, uf);
+    return uv ? uv : sv;
+}
 static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDescriptorImageInfo *ii, VkBufferView *bv_out) {   // caller holds g_tmu; returns 0..3 writes added
     treg_ent ent = g_treg[id], *e = &ent;
     int nw = 0;
@@ -2863,6 +2879,7 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     VkImageView iv = (!dead && ounce && !e->img && g_nimg_slots && id > 0 && id < (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT)
                       && !im->m.z && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples == 1 && (feats(view_fmt(e, im).vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
                      ? view_of(e, im, -1, 1, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
+    VkImageView uv = (!dead && !e->img && g_nutex_slots && id < (int)g_nutex_slots) ? utex_view(e, im, view) : VK_NULL_HANDLE;
     pthread_mutex_lock(&g_tmu);
     if (g_pfb_st && !e->img) {
         if (view == g_null_view) g_pfb_st[id] |= PFB_NULL; else g_pfb_st[id] &= (uint8_t)~PFB_NULL;
@@ -2878,8 +2895,8 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
                                        .descriptorType = e->img ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &ii[nw]};
         nw++;
     }
-    if (!e->img && view && g_nutex_slots && id < (int)g_nutex_slots && slot_put_locked(VKA_POOL_UTEX_BINDING, id, view, ser, 2)) {
-        ii[nw] = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+    if (uv && slot_put_locked(VKA_POOL_UTEX_BINDING, id, uv, ser, 2)) {
+        ii[nw] = (VkDescriptorImageInfo){VK_NULL_HANDLE, uv, VK_IMAGE_LAYOUT_GENERAL};
         w[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_set, .dstBinding = VKA_POOL_UTEX_BINDING, .dstArrayElement = (uint32_t)id, .descriptorCount = 1,
                                        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &ii[nw]};
         nw++;
@@ -3107,9 +3124,10 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     // The pool table's slot: the texture's own view ("What each slot of the pool tables holds"), written only when it changes
     VkImageView sv = VK_NULL_HANDLE; int bind_view = VKA_ENV("DM_VK_POOL_SLOT_BIND", 0) != 0;
     if (g_set && vw && !force && id > 0 && id < (int)(e0.img ? g_nimg_slots : g_ntex_slots)) sv = bind_view ? vw : treg_dead(id, &e0) ? VK_NULL_HANDLE : view_of(&e0, im, -1, 0, VK_FORMAT_UNDEFINED);
+    VkImageView uv = (!e0.img && sv && g_nutex_slots && id < (int)g_nutex_slots) ? utex_view(&e0, im, sv) : VK_NULL_HANDLE;
     pthread_mutex_lock(&g_tmu);
     int put = sv && slot_put_locked(e0.img ? 2 : 0, id, sv, im->serial, 1);
-    int put_u = !e0.img && sv && g_nutex_slots && id < (int)g_nutex_slots && slot_put_locked(VKA_POOL_UTEX_BINDING, id, sv, im->serial, 1);
+    int put_u = uv && slot_put_locked(VKA_POOL_UTEX_BINDING, id, uv, im->serial, 1);
     int ovw = (put || put_u) && g_slot_overwrite;
     if (ovw) g_slot_overwrite = 0;
     if (put && !e0.img && g_pfb_st && sv != g_null_view) g_pfb_st[id] &= (uint8_t)~PFB_NULL;
@@ -3118,12 +3136,12 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     pthread_mutex_unlock(&g_tmu);
     if (put || put_u) {
         if (ovw) { uint64_t qf = vka_fence_queued(); if (qf > vka_done()) vka_wait_done(qf, vka_hang_ns()); }
-        VkDescriptorImageInfo di = {VK_NULL_HANDLE, sv, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo di[2] = {{VK_NULL_HANDLE, sv, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, uv, VK_IMAGE_LAYOUT_GENERAL}};
         VkWriteDescriptorSet wr[2]; uint32_t nwr = 0;
         if (put) wr[nwr++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_set, .dstBinding = e0.img ? 2 : 0, .dstArrayElement = (uint32_t)id, .descriptorCount = 1,
-                                                    .descriptorType = e0.img ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &di};
+                                                    .descriptorType = e0.img ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &di[0]};
         if (put_u) wr[nwr++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_set, .dstBinding = VKA_POOL_UTEX_BINDING, .dstArrayElement = (uint32_t)id, .descriptorCount = 1,
-                                                      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &di};
+                                                      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &di[1]};
         vk.vkUpdateDescriptorSets(V.dev, nwr, wr, 0, NULL);
     }
     return vw;

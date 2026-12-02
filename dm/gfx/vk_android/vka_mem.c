@@ -834,8 +834,19 @@ void dm_vka_vpool_unmap(uint64_t va, uint64_t size) {
     atomic_fetch_add_explicit(&g_sg_gen, 1, memory_order_release);
     pthread_mutex_unlock(&g_va_mu);
 }
+// Active virtual-pool aliases (g_va) for frame capture (vka_capture.c): at most max copied, total count returned.
+int vka_cap_vpool(uint64_t *va, uint64_t *pa, uint64_t *size, int max) {
+    pthread_mutex_lock(&g_va_mu);
+    int n = g_nva;
+    for (int i = 0; i < n && i < max; i++) { va[i] = g_va[i].va; pa[i] = g_va[i].pa; size[i] = g_va[i].size; }
+    pthread_mutex_unlock(&g_va_mu);
+    return n;
+}
+void mtl_pool_need(const void *addr, uint64_t len, const char *why);
 void dm_vka_vpool_map(uint64_t va, uint64_t pa, uint64_t size) {
     if (!size) return;
+    // Place the backing physical range before publishing the alias so raw global memory (vka_mem_chunks, which skips unplaced segments) sees virtual-pool scratch buffers too.
+    mtl_pool_need((const void *)(uintptr_t)pa, size, "virtual pool map");
     uint64_t end = size > UINT64_MAX - va ? UINT64_MAX : va + size;
     pthread_mutex_lock(&g_va_mu);
     va_remove_locked(va, end);

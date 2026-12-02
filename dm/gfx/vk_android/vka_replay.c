@@ -141,6 +141,16 @@ static void add_pools(const uint8_t *d, size_t n) {   // the replay's pool list,
         mtl_pool_add((void *)(uintptr_t)a.mem, a.size); nvn_dirty_add_range((void *)(uintptr_t)a.mem, a.size); rp_pools_added++;
     }
 }
+static int rp_vpools_added;
+static void add_vpools(const uint8_t *d, size_t n) {
+    void dm_vka_vpool_map(uint64_t va, uint64_t pa, uint64_t size);
+    for (size_t o = 0; o + sizeof(cap_vpol) <= n; o += sizeof(cap_vpol)) {
+        cap_vpol a; memcpy(&a, d + o, sizeof a);
+        if (!dec_addr(NULL, &a.pa, 0, 0) || !a.pa) RFAIL("a virtual pool alias lies in no captured region");
+        dm_vka_vpool_map(a.va, a.pa, a.size);
+        rp_vpools_added++;
+    }
+}
 // A TPIX chunk: the image made as the replay makes it (vka_tex_get), then its levels and slices copied in from the captured bytes
 static uint64_t g_fill_n, g_fill_bytes;
 static void fill_tex(const uint8_t *d, size_t n) {
@@ -338,6 +348,7 @@ __attribute__((visibility("default"))) int nxhost_replay(int argc, char **argv) 
         if (m0 && !cap_is_addr(m0)) rp_bad++;   // a live address the capture could not place (outside every pool)
         if (rp_bad != b0) { if (ntreg_bad++ < 4) printf("[RED] nxreplay: texture registry entry %d (ser=%llu): its storage is in no captured region: left unregistered\n", e->tid, (unsigned long long)e->t.serial); e->ok = 0; rp_bad = b0; } }
     for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_PADD && rp_ch[i].c.submit <= 1) add_pools(rp_ch[i].d, rp_ch[i].c.raw);
+    for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_VPOL && rp_ch[i].c.submit <= 1) add_vpools(rp_ch[i].d, rp_ch[i].c.raw);
     if (rp_bad) RFAIL("%llu captured pointers (pools, descriptor pools) name no captured object or region", (unsigned long long)rp_bad);
     if (ntreg_bad) printf("%llu texture registry entries left unregistered (storage in no captured region)\n", (unsigned long long)ntreg_bad);
     check_programs(chain);
@@ -347,7 +358,7 @@ __attribute__((visibility("default"))) int nxhost_replay(int argc, char **argv) 
 
     // what each submit takes before it: if nothing, the replay need not wait for the GPU in between
     uint8_t *has_state = calloc(nsub + 2, 1);
-    for (size_t i = 0; i < rp_nch; i++) { uint32_t t = rp_ch[i].c.tag; if (t == CAP_PADD || t == CAP_PDIF || t == CAP_TREG || t == CAP_SREG || t == CAP_TPIX) has_state[MIN(rp_ch[i].c.submit, nsub + 1)] = 1; }
+    for (size_t i = 0; i < rp_nch; i++) { uint32_t t = rp_ch[i].c.tag; if (t == CAP_PADD || t == CAP_VPOL || t == CAP_PDIF || t == CAP_TREG || t == CAP_SREG || t == CAP_TPIX) has_state[MIN(rp_ch[i].c.submit, nsub + 1)] = 1; }
     const uint8_t *lpix = NULL; uint64_t lpixn = 0;
     for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_LPIX) { lpix = rp_ch[i].d; lpixn = rp_ch[i].c.raw; }
     char live[65]; for (int i = 0; i < 32; i++) snprintf(live + 2 * i, 3, "%02x", pres->sha256[i]);
@@ -368,6 +379,7 @@ __attribute__((visibility("default"))) int nxhost_replay(int argc, char **argv) 
             for (size_t i = 0; i < rp_nch; i++) {
                 cap_chunk *c = &rp_ch[i].c; uint8_t *d = rp_ch[i].d; if (c->submit != s) continue;
                 if (c->tag == CAP_PADD && s > 1) add_pools(d, c->raw);
+                else if (c->tag == CAP_VPOL && s > 1) add_vpools(d, c->raw);
                 else if (c->tag == CAP_PDIF) for (size_t o = 0; o + 24 <= c->raw;) { uint32_t r; uint64_t off, len; memcpy(&r, d + o, 4); memcpy(&off, d + o + 8, 8); memcpy(&len, d + o + 16, 8);
                     if (r >= rp_nrg || off + len > rp_rg[r].size || o + 24 + len > c->raw) RFAIL("a pool change outside its region"); dm_guest_write_prepare(rp_rg[r].mem + off, (size_t)len); memcpy(rp_rg[r].mem + off, d + o + 24, (size_t)len); o += 24 + (size_t)len; }
                 else if (c->tag == CAP_TREG) for (size_t o = 0; o + sizeof(cap_treg) <= c->raw; o += sizeof(cap_treg)) { cap_treg *e = (cap_treg *)(d + o); if (!e->ok) continue;
