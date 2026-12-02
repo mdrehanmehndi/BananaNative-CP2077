@@ -3641,4 +3641,135 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
              done ? how : "nothing readable", done ? "" : ": zeros");
     if (im) vka_tex_drop(im);
 }
+
+typedef struct {
+    VkImage img;
+    uint64_t serial;
+    int vkfmt;
+    VkImageAspectFlags asp;
+    uint32_t w, h, d, layers, bpb;
+    VkDeviceSize off, bytes;
+    uint32_t cw, ch, cd, clayers;
+} cs0_diag_copy;
+typedef struct {
+    uint8_t *ptr;
+    int n;
+    cs0_diag_copy c[48];
+} cs0_diag_ctx;
+
+static void cs0_diag_done(void *arg) {
+    cs0_diag_ctx *ctx = arg;
+    for (int i = 0; i < ctx->n; i++) {
+        const cs0_diag_copy *c = &ctx->c[i];
+        const uint8_t *p = ctx->ptr + c->off;
+        size_t nz_b = 0, nz_w = 0; uint32_t fw[4] = {0}; int nfw = 0;
+        for (size_t j = 0; j < c->bytes; j++) if (p[j]) nz_b++;
+        for (size_t j = 0; j + 4 <= c->bytes; j += 4) {
+            uint32_t w; memcpy(&w, p + j, 4);
+            if (w) { nz_w++; if (nfw < 4) fw[nfw++] = w; }
+        }
+        VLOG("cs0-diag vram[%d]: ser=%llu vkfmt=%d asp=%#x img=%ux%ux%u(ly=%u) copy=%ux%ux%u(ly=%u,%zu B) nz_bytes=%zu nz_words=%zu first_nz=%08x %08x %08x %08x",
+             i, (unsigned long long)c->serial, c->vkfmt, (unsigned)c->asp, c->w, c->h, c->d, c->layers,
+             c->cw, c->ch, c->cd, c->clayers, (size_t)c->bytes, nz_b, nz_w, fw[0], fw[1], fw[2], fw[3]);
+    }
+    free(ctx);
+}
+
+static void cs0_diag_view_info(vka_img *im, const void *vh, int *vf, int *vt, unsigned *va) {
+    *vf = -1; *vt = -1; *va = 0;
+    if (!im || !vh) return;
+    for (view_ent *v = VIEWS(im); v; v = v->next) {
+        if ((const void *)v->v == vh) { *vf = (int)v->f; *vt = (int)v->t; *va = (unsigned)v->asp; return; }
+    }
+}
+
+void vka_tex_diag_cs0(VkCommandBuffer cb) {
+    VLOG("cs0-diag: frame %llu pre-dispatch dump of 542x1280 and 17x40x64 pool entries", (unsigned long long)vka_frame());
+    cs0_diag_ctx *ctx = calloc(1, sizeof *ctx);
+    vka_img *seen_im[48] = {0}; int nseen = 0;
+    VkDeviceSize total = 0;
+    pthread_mutex_lock(&g_tmu);
+    for (int id = 1; id < g_ntreg; id++) {
+        const treg_ent *e = &g_treg[id];
+        if (!e->t.serial) continue;
+        int match_g = e->t.d.width == 542 && e->t.d.height == 1280;
+        int match_l = e->t.d.width == 17 && e->t.d.height == 40 && (e->t.d.depth == 64 || (e->has_v && e->v.nlayers == 64));
+        if (!match_g && !match_l) continue;
+        smap_ent *sm = map_get(e->t.serial);
+        vka_img *im = sm ? sm->im : NULL;
+        const void *b0 = (uint32_t)id < g_sv[0].n ? g_sv[0].e[id].v : NULL;
+        const void *b2 = (uint32_t)id < g_sv[2].n ? g_sv[2].e[id].v : NULL;
+        const void *b4 = (uint32_t)id < g_sv[4].n ? g_sv[4].e[id].v : NULL;
+        int nv = 0;
+        if (im) for (view_ent *v = VIEWS(im); v; v = v->next) nv++;
+        int b0f, b0t, b2f, b2t, b4f, b4t; unsigned b0a, b2a, b4a;
+        cs0_diag_view_info(im, b0, &b0f, &b0t, &b0a);
+        cs0_diag_view_info(im, b2, &b2f, &b2t, &b2a);
+        cs0_diag_view_info(im, b4, &b4f, &b4t, &b4a);
+        VLOG("cs0-diag reg id=%#x ser=%llu nvn_fmt=%#x tgt=%d %ux%ux%u lv=%u fl=%#x eimg=%u st=%u "
+             "view(fmt=%d:%#x tgt=%d:%d ds=%d:%u) mem=%p | im=%p imser=%llu vkfmt=%d asp=%#x imtgt=%d %ux%ux%u ly=%u lv=%u imem=%p usage=%#x init=%u gpu=%u mode=%u nv=%d | "
+             "b0=%p(%s,f=%d,t=%d,a=%#x) b2=%p(f=%d,t=%d,a=%#x) b4=%p(%s,f=%d,t=%d,a=%#x)",
+             id, (unsigned long long)e->t.serial, e->t.d.format, e->t.d.target, e->t.d.width, e->t.d.height, e->t.d.depth, e->t.d.levels, e->t.d.flags,
+             e->img, e->t.stencil, e->has_v && e->v.set_format, e->has_v ? e->v.format : 0, e->has_v && e->v.set_target, e->has_v ? e->v.target : -1,
+             e->has_v && e->v.set_dsmode, e->has_v ? e->v.dsmode : 0, (const void *)e->t.mem,
+             (void *)im, im ? (unsigned long long)im->serial : 0ull, im ? (int)im->f.vk : -1, im ? (unsigned)im->aspect : 0u, im ? im->d.target : -1,
+             im ? im->w : 0u, im ? im->h : 0u, im ? im->depth : 0u, im ? im->layers : 0u, im ? im->levels : 0u, im ? (const void *)im->mem : NULL,
+             im ? (unsigned)im->usage : 0u, im ? im->inited : 0u, im ? im->gpu_owned : 0u, im ? im->mode : 0u, nv,
+             b0, b0 == (const void *)g_null_view ? "NULLV" : "v", b0f, b0t, b0a,
+             b2, b2f, b2t, b2a,
+             b4, b4 == (const void *)g_null_view ? "NULLV" : "v", b4f, b4t, b4a);
+        if (ctx && im && im->img && im->inited && im->samples <= 1 && !compressed(&im->f)) {
+            int dup = 0;
+            for (int k = 0; k < nseen; k++) if (seen_im[k] == im) { dup = 1; break; }
+            if (!dup && nseen < 48) {
+                seen_im[nseen++] = im;
+                static const VkImageAspectFlags asps[3] = {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT};
+                for (int a = 0; a < 3 && ctx->n < 48; a++) {
+                    if (!(im->aspect & asps[a])) continue;
+                    uint32_t bpb = asps[a] == VK_IMAGE_ASPECT_COLOR_BIT ? im->f.bpb : asps[a] == VK_IMAGE_ASPECT_STENCIL_BIT ? 1u : (im->f.vk == VK_FORMAT_D16_UNORM ? 2u : 4u);
+                    int is_g = im->w == 542 && im->h == 1280;
+                    uint32_t cw = im->w, ch = is_g ? 64u : im->h;
+                    uint32_t cd = is_g ? 1u : (im->d.target == NVN_TEXTURE_TARGET_3D ? im->depth : 1u);
+                    uint32_t cl = is_g ? 1u : (im->d.target == NVN_TEXTURE_TARGET_3D ? 1u : im->layers);
+                    if (!cw || !ch || !cd || !cl) continue;
+                    if (cd > 64) cd = 64;
+                    if (cl > 64) cl = 64;
+                    VkDeviceSize sz = (VkDeviceSize)cw * ch * cd * cl * bpb;
+                    VkDeviceSize off = (total + 15) & ~(VkDeviceSize)15;
+                    if (off + sz > (16u << 20)) continue;
+                    ctx->c[ctx->n++] = (cs0_diag_copy){im->img, im->serial, (int)im->f.vk, asps[a], im->w, im->h, im->depth, im->layers, bpb, off, sz, cw, ch, cd, cl};
+                    total = off + sz;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_tmu);
+    vka_span sp = {0};
+    if (!cb || !ctx || !ctx->n || !vka_static(total, 64, &sp)) {
+        VLOG("cs0-diag: no VRAM copies queued (cb=%p ctx=%p n=%d total=%llu)", (void *)cb, (void *)ctx, ctx ? ctx->n : -1, (unsigned long long)total);
+        free(ctx);
+        return;
+    }
+    ctx->ptr = sp.ptr;
+    vka_disp_settle(cb);
+    vka_barrier(cb);
+    for (int i = 0; i < ctx->n; i++) {
+        const cs0_diag_copy *c = &ctx->c[i];
+        int32_t y0 = (c->w == 542 && c->h == 1280) ? 576 : 0;
+        VkBufferImageCopy reg = {
+            .bufferOffset = sp.off + c->off,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource = {c->asp, 0, 0, c->clayers},
+            .imageOffset = {0, y0, 0},
+            .imageExtent = {c->cw, c->ch, c->cd},
+        };
+        vk.vkCmdCopyImageToBuffer(cb, c->img, VK_IMAGE_LAYOUT_GENERAL, sp.buf, 1, &reg);
+    }
+    VkMemoryBarrier hb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
+    vka_barrier(cb);
+    vka_after(vka_fence_last() + 1, cs0_diag_done, ctx);
+    VLOG("cs0-diag: queued %d VRAM slice copies (%llu bytes) at fence %llu", ctx->n, (unsigned long long)total, (unsigned long long)(vka_fence_last() + 1));
+}
 #endif
