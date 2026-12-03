@@ -1455,18 +1455,18 @@ uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, ui
     uint32_t bound = w[3], ver = w[1];
     uint32_t *dset = NULL, *dbind = NULL, *dflags = NULL, *ptr_sc = NULL, *ptr_to = NULL;
     uint32_t *arr_el = NULL, *arr_ln = NULL, *rt = NULL, *ac_pv = NULL, *ac_idx = NULL, *img_ac = NULL, *si_img = NULL;
-    uint32_t *fetch_own = NULL;
-    uint8_t *is_int = NULL, *is_zero_f = NULL, *from_int = NULL, *int_texel = NULL, *is_img = NULL;
+    uint32_t *fetch_own = NULL, *bc_own = NULL;
+    uint8_t *is_int = NULL, *is_zero_f = NULL, *from_int = NULL, *int_texel = NULL, *is_img = NULL, *fn_var = NULL;
     uint32_t (*img_f)[7] = NULL;
     vec_t o = {0};
 
     dset = calloc(bound, 4); dbind = calloc(bound, 4); dflags = calloc(bound, 4);
     ptr_sc = calloc(bound, 4); ptr_to = calloc(bound, 4); arr_el = calloc(bound, 4); arr_ln = calloc(bound, 4);
     rt = calloc(bound, 4); ac_pv = calloc(bound, 4); ac_idx = calloc(bound, 4); img_ac = calloc(bound, 4); si_img = calloc(bound, 4);
-    fetch_own = calloc(bound, 4);
-    is_int = calloc(bound, 1); is_zero_f = calloc(bound, 1); from_int = calloc(bound, 1); int_texel = calloc(bound, 1); is_img = calloc(bound, 1);
+    fetch_own = calloc(bound, 4); bc_own = calloc(bound, 4);
+    is_int = calloc(bound, 1); is_zero_f = calloc(bound, 1); from_int = calloc(bound, 1); int_texel = calloc(bound, 1); is_img = calloc(bound, 1); fn_var = calloc(bound, 1);
     img_f = calloc(bound, sizeof *img_f);
-    if (!dset || !dbind || !dflags || !ptr_sc || !ptr_to || !arr_el || !arr_ln || !rt || !ac_pv || !ac_idx || !img_ac || !si_img || !fetch_own || !is_int || !is_zero_f || !from_int || !int_texel || !is_img || !img_f)
+    if (!dset || !dbind || !dflags || !ptr_sc || !ptr_to || !arr_el || !arr_ln || !rt || !ac_pv || !ac_idx || !img_ac || !si_img || !fetch_own || !bc_own || !is_int || !is_zero_f || !from_int || !int_texel || !is_img || !fn_var || !img_f)
         FAIL("out of memory");
     for (uint32_t i = 0; i < bound; i++) dset[i] = dbind[i] = ~0u;
 
@@ -1545,6 +1545,7 @@ uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, ui
     for (size_t i = first_fn; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+        if (op == OpVariable && len >= 4 && w[i + 2] < bound && w[i + 3] == 7) fn_var[w[i + 2]] = 1;
         if (op != OpStore && op != PI_OpImageWrite && op != OpFunction && op != OpLabel && len >= 3 && w[i + 1] < bound && w[i + 2] < bound) {
             // Record result type for instructions with a result ID (skip terminators / control ops without result)
             if (op != 246 && op != 247 && op != 249 && op != 250 && op != 251 && op != 252 && op != 253 && op != 254 && op != 255 && op != 224 && op != 225 && op != 56)
@@ -1578,9 +1579,9 @@ uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, ui
                 nst++;
             }
         } else if (op == PI_OpImageWrite && len >= 4 && w[i + 1] < bound && w[i + 3] < bound && img_ac[w[i + 1]]) {
-            if (int_texel[w[i + 3]] && nst < PI_MAX_SITES) {
-                uint32_t ac = img_ac[w[i + 1]];
-                st[nst] = (typeof(st[0])){i, op, ac_pv[ac] - 1, ac_idx[ac], ac, w[i + 1], 0, 0, 0, 1, 0, 1};
+            uint32_t ac = img_ac[w[i + 1]], pvi = ac_pv[ac] - 1;
+            if (int_texel[w[i + 3]] && img_f[pv[pvi].img_ty][1] != 2 && nst < PI_MAX_SITES) {
+                st[nst] = (typeof(st[0])){i, op, pvi, ac_idx[ac], ac, w[i + 1], 0, 0, 0, 1, 0, 1};
                 nst++;
             }
         } else if (op == PI_OpVectorShuffle && len >= 6 && w[i + 2] < bound && w[i + 3] < bound && w[i + 4] < bound) {
@@ -1606,8 +1607,42 @@ uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, ui
             uint32_t s = fetch_own[id] - 1;
             if (op == PI_OpVectorShuffle && w[i + 2] < bound && fetch_own[w[i + 2]] == s + 1) continue;
             if (op == PI_OpCompositeExtract && w[i + 2] < bound && fetch_own[w[i + 2]] == s + 1) continue;
-            if (op == OpBitcast && k == 3 && w[i + 1] < bound && is_int[w[i + 1]]) st[s].int_u++;
+            if (op == OpBitcast && k == 3 && w[i + 1] < bound && is_int[w[i + 1]] && w[i + 2] < bound) bc_own[w[i + 2]] = s + 1;
             else st[s].nonint_u++;
+        }
+        i += len;
+    }
+
+    // Pass 2c: verify bitcasted int values actually see an integer op (not just OpStore/OpLoad/OpSelect/OpPhi -> OpBitcast %float round-trips)
+    for (int pass = 0; pass < 4; pass++) {
+        for (size_t i = first_fn; i < nw;) {
+            uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+            if (op == OpStore && len >= 3 && w[i + 1] < bound && w[i + 2] < bound && fn_var[w[i + 1]] && bc_own[w[i + 2]]) bc_own[w[i + 1]] = bc_own[w[i + 2]];
+            else if (op == OpLoad && len >= 4 && w[i + 2] < bound && w[i + 3] < bound && fn_var[w[i + 3]] && bc_own[w[i + 3]]) bc_own[w[i + 2]] = bc_own[w[i + 3]];
+            else if (op == OpCopyObject && len >= 4 && w[i + 2] < bound && w[i + 3] < bound && bc_own[w[i + 3]]) bc_own[w[i + 2]] = bc_own[w[i + 3]];
+            else if (op == OpSelect && len >= 6 && w[i + 2] < bound) {
+                uint32_t o1 = w[i + 4] < bound ? bc_own[w[i + 4]] : 0, o2 = w[i + 5] < bound ? bc_own[w[i + 5]] : 0;
+                if (o1 || o2) bc_own[w[i + 2]] = o1 ? o1 : o2;
+            } else if (op == 245 /*OpPhi*/ && len >= 5 && w[i + 2] < bound) {
+                for (uint32_t k = 3; k + 1 < len; k += 2) if (w[i + k] < bound && bc_own[w[i + k]]) { bc_own[w[i + 2]] = bc_own[w[i + k]]; break; }
+            }
+            i += len;
+        }
+    }
+    for (size_t i = first_fn; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        uint32_t first_op = (op == OpStore || op == PI_OpImageWrite || op == 249 || op == 250 || op == 251 || op == 254 || op == 224 || op == 225) ? 1 : 3;
+        if (op == OpLabel || op == OpFunction || op == 56 || op == 246 || op == 247 || op == 252 || op == 253 || op == 255) first_op = len;
+        for (uint32_t k = first_op; k < len; k++) {
+            uint32_t id = w[i + k];
+            if (id >= bound || !bc_own[id]) continue;
+            if (op == OpStore && k == 2 && w[i + 1] < bound && fn_var[w[i + 1]]) continue;
+            if (op == OpLoad && k == 3 && fn_var[id]) continue;
+            if (op == OpCopyObject && k == 3) continue;
+            if (op == OpSelect && (k == 4 || k == 5)) continue;
+            if (op == 245 && ((k - 3) & 1) == 0) continue;
+            if (op == OpBitcast && k == 3 && w[i + 1] < bound && (w[i + 1] == t_f32 || w[i + 1] == t_v4f)) continue;
+            st[bc_own[id] - 1].int_u++;
         }
         i += len;
     }
@@ -1696,19 +1731,19 @@ uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, ui
 
     *sites = nretype; *out_nw = o.n;
     free(dset); free(dbind); free(dflags); free(ptr_sc); free(ptr_to); free(arr_el); free(arr_ln);
-    free(rt); free(ac_pv); free(ac_idx); free(img_ac); free(si_img); free(fetch_own);
-    free(is_int); free(is_zero_f); free(from_int); free(int_texel); free(is_img); free(img_f);
+    free(rt); free(ac_pv); free(ac_idx); free(img_ac); free(si_img); free(fetch_own); free(bc_own);
+    free(is_int); free(is_zero_f); free(from_int); free(int_texel); free(is_img); free(fn_var); free(img_f);
     return o.w;
 none:
     free(dset); free(dbind); free(dflags); free(ptr_sc); free(ptr_to); free(arr_el); free(arr_ln);
-    free(rt); free(ac_pv); free(ac_idx); free(img_ac); free(si_img); free(fetch_own);
-    free(is_int); free(is_zero_f); free(from_int); free(int_texel); free(is_img); free(img_f);
+    free(rt); free(ac_pv); free(ac_idx); free(img_ac); free(si_img); free(fetch_own); free(bc_own);
+    free(is_int); free(is_zero_f); free(from_int); free(int_texel); free(is_img); free(fn_var); free(img_f);
     return NULL;
 fail:
     free(o.w);
     free(dset); free(dbind); free(dflags); free(ptr_sc); free(ptr_to); free(arr_el); free(arr_ln);
-    free(rt); free(ac_pv); free(ac_idx); free(img_ac); free(si_img); free(fetch_own);
-    free(is_int); free(is_zero_f); free(from_int); free(int_texel); free(is_img); free(img_f);
+    free(rt); free(ac_pv); free(ac_idx); free(img_ac); free(si_img); free(fetch_own); free(bc_own);
+    free(is_int); free(is_zero_f); free(from_int); free(int_texel); free(is_img); free(fn_var); free(img_f);
     return NULL;
 #undef FAIL
 }

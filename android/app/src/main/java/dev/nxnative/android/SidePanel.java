@@ -61,14 +61,14 @@ final class SidePanel extends FrameLayout {
     // mode and focusing some view (ViewRootImpl.leaveTouchMode), never reaching padKey; with a plain view focused Android lets it through
     private final View menuSink;
     // The icon of each section's row in the menu
-    private static final int[] TAB_ICONS = {R.drawable.ic_speed, R.drawable.ic_display, R.drawable.ic_gamepad, R.drawable.ic_tune};
+    private static final int[] TAB_ICONS = {R.drawable.ic_speed, R.drawable.ic_display, R.drawable.ic_gamepad, R.drawable.ic_tune, R.drawable.ic_build};
     private static final int MENU_TEXT = 0xFFE6E1E5, MENU_TEXT2 = 0xFFCAC4D0;   // Material 3's dark on-surface and on-surface-variant, as Eden's drawer
     private static final int MENU_ACTIVE = 0x3DFFD54F;   // the section that shows: a faint banana pill (a controller's selection is the full one)
     private final Runnable tick = this::refresh;
 
     // The sections: each a builder of its own (build); Performance's rows refresh twice a second while it shows
-    static final String[] TAB_NAMES = {"Performance", "Display", "Controls", "General"};
-    private static final int TAB_PERF = 0, TAB_DISPLAY = 1, TAB_CONTROLS = 2, TAB_GENERAL = 3;
+    static final String[] TAB_NAMES = {"Performance", "Display", "Controls", "General", "Developer"};
+    private static final int TAB_PERF = 0, TAB_DISPLAY = 1, TAB_CONTROLS = 2, TAB_GENERAL = 3, TAB_DEV = 4;
     private int tab = TAB_PERF;
     private static final int FOCUS = 0xFFFFD54F;   // a controller's selection in the menu and the focus frame: a banana yellow, dark text on it
     private static final int FRAME_RADIUS_DP = 14;   // the focus frame's corners, and the press highlight's of a row (rowRipple): one shape
@@ -80,6 +80,8 @@ final class SidePanel extends FrameLayout {
     private View lit;   // the view with the focus frame
     /** GameActivity: the game's held buttons released when the drawer opens (releaseGameInput) */
     Runnable onOpen;
+    /** GameActivity: called when the Developer capture-overlay toggle changes */
+    Runnable onDevOverlayChange;
 
     /** The rows GameActivity adds from its on-screen controls (TouchControls) */
     interface Rows {
@@ -309,7 +311,11 @@ final class SidePanel extends FrameLayout {
             else menuRow(R.drawable.ic_pause, Tx.s(R.string.game_pause_the_game), -1, () -> { close(); ga.pause(); });
         }
         String[] names = Tx.arr(R.array.arr_panel_tabs);
-        for (int i = 0; i < TAB_NAMES.length; i++) { int k = i; menuRow(TAB_ICONS[i], names[i], k, () -> showPage(k)); }
+        for (int i = 0; i < TAB_NAMES.length; i++) {
+            int k = i;
+            String label = i < names.length ? names[i] : Tx.s(R.string.game_dev_tab);
+            menuRow(TAB_ICONS[i], label, k, () -> showPage(k));
+        }
         menuRow(R.drawable.ic_exit, Tx.s(R.string.game_stop_the_game), -1, this::stopDialog);
         paintMenu();
     }
@@ -662,6 +668,7 @@ final class SidePanel extends FrameLayout {
         if (tab == TAB_DISPLAY) { display(); return; }
         if (tab == TAB_CONTROLS) { controls(); return; }
         if (tab == TAB_GENERAL) { general(); return; }
+        if (tab == TAB_DEV) { developer(); return; }
 
         head(Tx.s(R.string.common_frame_rate_cap));   // the game's own frame rate; frame generation (below, its own heading) adds frames on top
         caps = new RadioGroup(act);
@@ -785,6 +792,21 @@ final class SidePanel extends FrameLayout {
         try (java.io.FileWriter w = new java.io.FileWriter(new java.io.File(ext, "ctl.txt"), true)) {
             w.write("env " + env + "=" + value + "\n");
         } catch (java.io.IOException e) { Native.note("[RED] game option " + env + ": the setting could not be sent to the game (" + e.getMessage() + "); it applies at the next start"); }
+    }
+
+    private void developer() {
+        DevFolder.ensure();
+        head(Tx.s(R.string.game_dev_tab));
+        android.widget.CheckBox cap = new android.widget.CheckBox(act);
+        cap.setText(Tx.s(R.string.game_dev_capture_overlay));
+        cap.setChecked(Prefs.devCaptureOverlay(act));
+        cap.setOnCheckedChangeListener((b, on) -> {
+            Prefs.devCaptureOverlay(act, on);
+            if (onDevOverlayChange != null) onDevOverlayChange.run();
+        });
+        box.addView(cap);
+        note("Host: " + Native.loadSource());
+        note(Tx.s(R.string.game_dev_folder_note, DevFolder.root().getAbsolutePath()));
     }
 
     /** Display: Resolution (a render_cfg game: Resolution alone), the picture (Fit / Stretch, size, position) and the overlay's items */

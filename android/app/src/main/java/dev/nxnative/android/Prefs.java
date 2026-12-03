@@ -41,6 +41,10 @@ final class Prefs {
     static boolean overlay(Context c) { return of(c).getBoolean("overlay", true); }
     static void overlay(Context c, boolean on) { of(c).edit().putBoolean("overlay", on).commit(); }
 
+    /** Whether the Developer floating "Capture" button shows on the game overlay. */
+    static boolean devCaptureOverlay(Context c) { return of(c).getBoolean("dev_capture_overlay", false); }
+    static void devCaptureOverlay(Context c, boolean on) { of(c).edit().putBoolean("dev_capture_overlay", on).commit(); }
+
     /** Whether GameActivity shows the newest log lines over the black screen until the game's first frame (on by default; crashes still show). */
     static boolean startupLog(Context c) { return of(c).getBoolean("startup_log", false); }
     static void startupLog(Context c, boolean on) { of(c).edit().putBoolean("startup_log", on).commit(); }

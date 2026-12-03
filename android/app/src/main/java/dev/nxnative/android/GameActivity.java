@@ -67,6 +67,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private TouchControls controls;
     private SidePanel panel;
     private View handle;   // the panel's strip along the right edge (clean mode hides it too; Back still opens the menu, and the panel from it)
+    private TextView captureBtn;   // floating Developer Capture pill (top-center, shown when Prefs.devCaptureOverlay is enabled)
+    private boolean capturePolling;
     private final HashSet<Integer> pads = new HashSet<>();   // the gamepads with a player: the on-screen controls hide while there is one
     private PadOrder order;   // which gamepad gets a player, and which is player 1 (hostSetup)
     // The in-game panel with a controller (PadPanel): the open / close combination; the pad keys the host holds down (released when the panel opens: releaseGameInput),
@@ -119,6 +121,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             fail(e.getMessage());
             return;
         }
+        android.widget.Toast.makeText(this, "Host: " + Native.loadSource(), android.widget.Toast.LENGTH_SHORT).show();
         FrameLayout root = new FrameLayout(this);
         rootView = root;
         SurfaceView surface = new SurfaceView(this);
@@ -179,6 +182,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         handle.setContentDescription(Tx.s(R.string.game_open_the_in_game_panel));
         handle.setOnClickListener(v -> panel.open());   // TalkBack's double tap
         root.addView(handle, root.indexOfChild(panel), new FrameLayout.LayoutParams(Math.round(20 * dp), Math.round(140 * dp), Gravity.END | Gravity.TOP));
+        captureBtn = buildCaptureButton(dp, id);
+        root.addView(captureBtn, root.indexOfChild(panel), captureButtonLayout(dp));
+        panel.onDevOverlayChange = this::updateCaptureButton;
+        updateCaptureButton();
         // Auto with a gamepad connected, or Off: the handle goes with the controls (Back or a gamepad's Home button opens the menu, and the panel from it)
         controls.onSwitch = v -> updateHandle(v);
         controls.setMode(TouchControls.mode(this, id));
@@ -780,6 +787,62 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private Map<String, String> rFacts;
     private List<Readiness.Check> rChecks;
 
+    private TextView buildCaptureButton(float dp, String titleId) {
+        TextView b = new TextView(this);
+        b.setText(Tx.s(R.string.game_dev_capture_btn));
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setTextColor(0xFFFFD54F);
+        int px = Math.round(14 * dp), py = Math.round(6 * dp);
+        b.setPadding(px, py, px, py);
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(0xCC1C1C1F);
+        bg.setCornerRadius(999 * dp);
+        bg.setStroke(Math.max(1, Math.round(dp)), 0x99FFD54F);
+        b.setBackground(bg);
+        b.setOnClickListener(v -> triggerDevCapture(titleId));
+        return b;
+    }
+
+    private FrameLayout.LayoutParams captureButtonLayout(float dp) {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        lp.topMargin = Math.round(10 * dp);
+        return lp;
+    }
+
+    private void updateCaptureButton() {
+        if (captureBtn != null) captureBtn.setVisibility(Prefs.devCaptureOverlay(this) ? View.VISIBLE : View.GONE);
+    }
+
+    private void triggerDevCapture(String titleId) {
+        if (capturePolling) return;
+        DevFolder.ensure();
+        File out = DevFolder.newCaptureFile(titleId);
+        if (Native.captureFrame(out.getAbsolutePath()) != 0) {
+            android.widget.Toast.makeText(this, Tx.s(R.string.game_dev_capture_failed), android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        capturePolling = true;
+        captureBtn.setAlpha(0.55f);
+        android.widget.Toast.makeText(this, Tx.s(R.string.game_dev_capture_started), android.widget.Toast.LENGTH_SHORT).show();
+        pollDevCapture(out.getName());
+    }
+
+    private void pollDevCapture(String fileName) {
+        ui.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) { capturePolling = false; return; }
+            int st = Native.captureStatus();
+            if (st == 1) {
+                pollDevCapture(fileName);
+                return;
+            }
+            capturePolling = false;
+            if (captureBtn != null) captureBtn.setAlpha(1f);
+            String msg = st == 2 ? Tx.s(R.string.game_dev_capture_done, fileName) : Tx.s(R.string.game_dev_capture_failed);
+            android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show();
+        }, 150);
+    }
+
     private void start() {
         String id = getIntent().getStringExtra("title_id"), name = getIntent().getStringExtra("name");
         bootName = name != null && !name.isEmpty() ? name : String.valueOf(id);
@@ -798,6 +861,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             List<String> user = new ArrayList<>(guard(AdvancedSettings.lines(this, id, PROTECTED), "Advanced", false));   // Settings > Advanced and the game's Advanced switches: before env.txt, so its lines and the game's own win
             List<String> envTxt = guard(userEnv(new File(files, "env.txt")), "env.txt", false);
             user.addAll(envTxt);   // diagnostic switches (every game: never DM_SAVE) (DM_SVC=1, DM_FS=1, ...), as the iPhone's Documents/env.txt
+            DevFolder.ensure();
+            List<String> devEnv = guard(userEnv(DevFolder.envFile()), "BananaNativeDev/env.txt", false);
+            user.addAll(devEnv);
             user.addAll(guard(LinkPlay.env(this, id), "Link Play", false));   // Game settings › Link Play (before the typed lines, which win)
             List<String> extra = guard(envLines(Prefs.gameEnv(this, id)), "the game's settings", false);
             user.addAll(extra);   // the game's own lines (its Game settings): after env.txt, so they win for this game
@@ -820,7 +886,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             List<String> env = new ArrayList<>(List.of(
                     "DM_ROMFS=" + romfs, "DM_SAVE=" + save, "DM_TEMP=" + temp, "DM_ROOT=" + root, "DM_AOC_DIR=" + aoc,
                     "HOME=" + files, "TMPDIR=" + getCacheDir(), "DM_BUILD_COMMIT=" + BuildConfig.NX_COMMIT,
-                    "DM_CTL=" + new File(files, "ctl.txt"), "NX_EXIT_RECORD=" + ExitWatch.record(this)));   // live control lines (android/TESTING.md "Live control", android/tools/nxctl.sh); DM_CTL= in env.txt turns it off
+                    "DM_CTL=" + new File(files, "ctl.txt"), "NX_EXIT_RECORD=" + ExitWatch.record(this),
+                    "NX_DEV_LOG=" + DevFolder.newLogFile(id).getAbsolutePath()));   // live control lines (android/TESTING.md "Live control", android/tools/nxctl.sh); DM_CTL= in env.txt turns it off
             // The shader layer lives in the pack (shaders/layer, kept between runs: LayerDir); a pack folder that cannot take it leaves the host's own place, DM_TEMP/shader_layer
             layerRoot = LayerDir.resolve(packDir, temp);
             runLayer = ShaderLibs.layerCovers(id, Prefs.layerEnv(this, id));   // the switch as the host gets it (DM_VK_LAYER=0 while Shaders while playing is off or in the player's lines; a Switch 2 title only)
@@ -920,6 +987,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             Native.note("[nxlaunch] save: " + save + " (" + saveHow + ")" + (saveNote != null ? "; " + saveNote : ""));
             if (cheatNote != null) Native.note(cheatNote);
             Native.note("nxnative " + BuildConfig.VERSION_NAME + " (" + BuildConfig.NX_COMMIT + ")" + BuildKind.logNote(Prefs.buildKind()) + ", host libnxhost_" + id + ".so; " + name + " " + id + " version " + pack.version);
+            Native.note("[nxlaunch] host source: " + Native.loadSource());
             Native.note("device " + Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + "), " + Build.SUPPORTED_ABIS[0]
                     + "; game " + game + "; pack " + packDir);
             if (envProblem != null) Native.note("[RED] env.txt: " + envProblem);

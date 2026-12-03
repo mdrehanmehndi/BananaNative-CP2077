@@ -220,6 +220,11 @@ static uint64_t g_cap_gone, g_cap_nostore, g_cap_ns, g_cap_unmapped, g_cap_segs,
 typedef struct { uint64_t lo, size; uint32_t kind, pending; uint64_t *hash; } cap_region;
 static cap_region *g_cap_reg; static uint32_t g_cap_nreg;
 static uint32_t *g_cap_rid; static uint32_t g_cap_nrid;
+typedef struct { uint64_t va, pa, sz; } cap_vp_ent;
+static cap_vp_ent *g_cap_vp; static int g_cap_nvp;
+static pthread_mutex_t g_cap_req_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_cap_req, g_cap_status;
+static char g_cap_req_path[1024];
 static nvn_hmap g_cap_tex = {.klen = sizeof(tex_t)}, g_cap_prog = {.klen = 16}, g_cap_dpol = {.klen = 8 + sizeof(dpool_t)}, g_cap_sync = {.klen = 8}, g_cap_pool = {.klen = 8 + sizeof(pool_t)};
 static nvn_hmap g_cap_seg = {.klen = 8}, g_cap_read = {.klen = 8}, g_cap_img = {.klen = 8};
 static int g_cap_no_read;
@@ -302,15 +307,32 @@ static uint64_t cap_pool_obj(const pool_t *p) {
     cap_enc_addr(NULL, &o.mem, 0, 0); cap_buf_put(&g_cap_pobj, &o, sizeof o);
     return cap_obj(CAP_K_POOL, idx);
 }
+static uint64_t cap_vpool_pa(uint64_t a, uint64_t len) {
+    if (!a) return 0;
+    for (int i = 0; i < g_cap_nvp; i++) {
+        if (a >= g_cap_vp[i].va && a - g_cap_vp[i].va + len <= g_cap_vp[i].sz)
+            return g_cap_vp[i].pa + (a - g_cap_vp[i].va);
+    }
+    return 0;
+}
 // A texture's storage outside every live pool (a pool finalized while the texture stays registered, a render target whose storage was given back): written as none. Its image is
 // found by serial and its content, the GPU's, is read back like any other; the storage address would name memory the replayer does not have (and the game may have reused)
 static int cap_in_pool(const tex_t *t) {
     if (!t->mem) return 1;
-    int r = cap_reg_find((uint64_t)(uintptr_t)t->mem);
-    return r >= 0 && !g_cap_reg[r].kind && (uint64_t)(uintptr_t)t->mem + t->L.size <= g_cap_reg[r].lo + g_cap_reg[r].size;
+    uint64_t addr = (uint64_t)(uintptr_t)t->mem;
+    int r = cap_reg_find(addr);
+    if (r >= 0 && !g_cap_reg[r].kind && addr + t->L.size <= g_cap_reg[r].lo + g_cap_reg[r].size) return 1;
+    uint64_t pa = cap_vpool_pa(addr, t->L.size);
+    if (!pa) return 0;
+    r = cap_reg_find(pa);
+    return r >= 0 && !g_cap_reg[r].kind && pa + t->L.size <= g_cap_reg[r].lo + g_cap_reg[r].size;
 }
 static void cap_tex_enc(tex_t *t, const char *what) {
     if (!cap_in_pool(t)) { t->mem = NULL; t->pool = NULL; g_cap_nostore++; }
+    else if (t->mem && cap_reg_find((uint64_t)(uintptr_t)t->mem) < 0) {
+        uint64_t pa = cap_vpool_pa((uint64_t)(uintptr_t)t->mem, t->L.size);
+        if (pa) t->mem = (uint8_t *)(uintptr_t)pa;
+    }
     char sv[sizeof g_cap_where]; const uint8_t *sb = g_cap_where_base; memcpy(sv, g_cap_where, sizeof sv);
     CAP_WHERE(t, "%s ser=%llu%s%s", what, (unsigned long long)t->serial, sb ? " in " : "", sb ? sv : "");
     cap_tex_fields(t, &g_cap_enc, NULL);
@@ -520,17 +542,22 @@ static void cap_vpool(uint32_t submit) {
     if (!va || !pa || !sz) { free(va); free(pa); free(sz); return; }
     int n = MIN(vka_cap_vpool(va, pa, sz, m), m);
     cap_buf bb = {0};
-    for (int i = 0; i < n; i++) {
-        if (!sz[i]) continue;
-        int r = cap_reg_find(pa[i]);
-        if (r < 0 || g_cap_reg[r].lo + g_cap_reg[r].size < pa[i] + sz[i]) {
-            if (r < 0 && cap_reg_find(pa[i] + sz[i] - 1) < 0) cap_reg_add(pa[i], sz[i], 0);
+    g_cap_nvp = 0;
+    if (n > 0) {
+        g_cap_vp = realloc(g_cap_vp, (size_t)n * sizeof *g_cap_vp);
+        for (int i = 0; i < n; i++) {
+            if (!sz[i]) continue;
+            int r = cap_reg_find(pa[i]);
+            if (r < 0 || g_cap_reg[r].lo + g_cap_reg[r].size < pa[i] + sz[i]) {
+                if (r < 0 && cap_reg_find(pa[i] + sz[i] - 1) < 0) cap_reg_add(pa[i], sz[i], 0);
+            }
+            if (g_cap_vp) g_cap_vp[g_cap_nvp++] = (cap_vp_ent){va[i], pa[i], sz[i]};
+            uint64_t enc_pa = pa[i];
+            cap_enc_addr(NULL, &enc_pa, sz[i], 0);
+            if (!cap_is_addr(enc_pa)) continue;
+            cap_vpol v = {va[i], enc_pa, sz[i]};
+            cap_buf_put(&bb, &v, sizeof v);
         }
-        uint64_t enc_pa = pa[i];
-        cap_enc_addr(NULL, &enc_pa, sz[i], 0);
-        if (!cap_is_addr(enc_pa)) continue;
-        cap_vpol v = {va[i], enc_pa, sz[i]};
-        cap_buf_put(&bb, &v, sizeof v);
     }
     if (bb.n) cap_put(&g_cap_w, CAP_VPOL, submit, bb.p, bb.n, 0);
     cap_buf_free(&bb); free(va); free(pa); free(sz);
@@ -630,9 +657,50 @@ void vka_capture_trigger(void) {
     }
 }
 
+static void cap_reset_state(void) {
+    for (uint32_t i = 0; i < g_cap_nreg; i++) free(g_cap_reg[i].hash);
+    free(g_cap_reg); g_cap_reg = NULL; g_cap_nreg = 0;
+    free(g_cap_rid); g_cap_rid = NULL; g_cap_nrid = 0;
+    free(g_cap_vp); g_cap_vp = NULL; g_cap_nvp = 0;
+    free(g_cap_treg0); g_cap_treg0 = NULL; g_cap_ntreg0 = 0;
+    free(g_cap_sreg0); g_cap_sreg0 = NULL; free(g_cap_sreg0_ok); g_cap_sreg0_ok = NULL; g_cap_nsreg0 = 0;
+    nvn_hm_clear(&g_cap_tex, NULL); nvn_hm_clear(&g_cap_prog, NULL); nvn_hm_clear(&g_cap_dpol, NULL);
+    nvn_hm_clear(&g_cap_sync, NULL); nvn_hm_clear(&g_cap_pool, NULL); nvn_hm_clear(&g_cap_seg, NULL);
+    nvn_hm_clear(&g_cap_read, NULL); nvn_hm_clear(&g_cap_img, NULL);
+    g_cap_tobj.n = g_cap_pobj.n = g_cap_progb.n = g_cap_dpolb.n = g_cap_kind.n = 0;
+    g_cap_ntex = g_cap_nprog = g_cap_ndpol = g_cap_nsync = g_cap_npool = g_cap_nseg = 0;
+    g_cap_active = g_cap_done = g_cap_failed = g_cap_no_read = 0;
+    g_cap_submit = g_cap_cur_submit = 0;
+    g_cap_vp_gen = 0;
+    g_cap_gone = g_cap_nostore = g_cap_ns = g_cap_unmapped = g_cap_segs = g_cap_tex_bytes = g_cap_tex_n = g_cap_tex_skip = 0;
+}
+int nxhost_capture_frame(const char *path) {
+    if (!path || !*path || strlen(path) >= sizeof g_cap_req_path) return -1;
+    if (atomic_load(&g_cap_status) == 1) return -1;
+    pthread_mutex_lock(&g_cap_req_mu);
+    strlcpy(g_cap_req_path, path, sizeof g_cap_req_path);
+    pthread_mutex_unlock(&g_cap_req_mu);
+    atomic_store(&g_cap_status, 1);
+    atomic_store(&g_cap_req, 1);
+    return 0;
+}
+int nxhost_capture_status(void) { return atomic_load(&g_cap_status); }
+
 // Hook: nvnQueuePresentTexture, before the present is queued
 void nvn_cap_present(const tex_t *t, const int crop[4]) {
-    if (!nvn_cap_enabled()) return;
+    if (!nvn_cap_enabled()) {
+        g_cap_presents++;
+        if (atomic_exchange(&g_cap_req, 0)) {
+            cap_reset_state();
+            pthread_mutex_lock(&g_cap_req_mu);
+            strlcpy(g_cap_path, g_cap_req_path, sizeof g_cap_path);
+            pthread_mutex_unlock(&g_cap_req_mu);
+            g_cap_at_s = 0;
+            g_cap_frame = (int)g_cap_presents + 1;
+            CLOG("on-demand capture queued for frame %d -> %s", g_cap_frame, g_cap_path);
+        }
+        return;
+    }
     g_cap_presents++;
     if (!g_cap_frame) {   // @seconds: the next frame is the one
         if ((now_ns() - g_t0_ns) / 1e9 >= g_cap_at_s) { g_cap_frame = (int)g_cap_presents + 1; CLOG("%.1f s: capturing frame %d (the next one)", (now_ns() - g_t0_ns) / 1e9, g_cap_frame); }
@@ -668,5 +736,15 @@ void nvn_cap_present(const tex_t *t, const int crop[4]) {
         g_cap_failed || !ok ? "[RED] " : "", g_cap_frame, g_cap_submit, (unsigned long long)g_cap_segs, g_cap_nreg, g_cap_ntex, (unsigned long long)g_cap_tex_n, g_cap_tex_bytes / 1048576.0,
         (unsigned long long)g_cap_tex_skip, (unsigned long long)g_cap_unmapped, (unsigned long long)g_cap_gone, (unsigned long long)g_cap_nostore, raw / 1048576.0, p.capture_ms, g_cap_path, ok ? "" : " (write failed)", hex, p.width, p.height, p.pixfmt);
     g_cap_active = 0; g_cap_done = 1;
+    if (atomic_load(&g_cap_status) == 1) atomic_store(&g_cap_status, (!g_cap_failed && ok) ? 2 : -1);
+    if (atomic_exchange(&g_cap_req, 0)) {
+        cap_reset_state();
+        pthread_mutex_lock(&g_cap_req_mu);
+        strlcpy(g_cap_path, g_cap_req_path, sizeof g_cap_path);
+        pthread_mutex_unlock(&g_cap_req_mu);
+        g_cap_at_s = 0;
+        g_cap_frame = (int)g_cap_presents + 1;
+        CLOG("on-demand capture queued for frame %d -> %s", g_cap_frame, g_cap_path);
+    }
 }
 #endif

@@ -80,7 +80,7 @@ void nxhost_fps_hold60_set(int on);   // hle_fpslock.c: a steps framework held a
 // ---- Log: the host's stdout and stderr go straight into the log file (nothing is lost when the process dies), and a thread copies new lines to logcat ----
 // At the end of the file the thread sleeps until the file is written (inotify IN_MODIFY), not on a 20 ms timer: the timer woke it 50 times a second for the whole game,
 // though the host writes a few lines a second once a level runs (power: every wakeup of an idle core costs). Without inotify it falls back to the timer
-static int g_log_fd = -1;
+static int g_log_fd = -1, g_dev_log_fd = -1;
 static char g_log_path[1024];
 static void log_wait(int in) {
     if (in >= 0) { char ev[512]; if (read(in, ev, sizeof ev) > 0 || errno == EINTR) return; }   // blocks until a write (several events in one read)
@@ -95,6 +95,7 @@ static void *logcat_tail(void *p) {
     for (;;) {
         ssize_t n = read(fd, buf + have, sizeof buf - 1 - have);
         if (n <= 0) { log_wait(in); continue; }   // (a write between the read and the wait leaves an event: the wait returns at once)
+        if (g_dev_log_fd >= 0) { ssize_t w = 0; while (w < n) { ssize_t r = write(g_dev_log_fd, buf + have + w, (size_t)(n - w)); if (r <= 0) break; w += r; } }
         have += (size_t)n; buf[have] = 0;
         char *s = buf, *e;
         while ((e = memchr(s, '\n', have - (size_t)(s - buf)))) {
@@ -311,6 +312,12 @@ static int g_win_ready;
 JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_start(JNIEnv *env, jclass cls, jobjectArray args, jobjectArray envs, jstring log, jstring cwd) {
     (void)cls;
     if (atomic_exchange(&g_started, 1)) return -1;
+    for (jsize i = 0, n = (*env)->GetArrayLength(env, envs); i < n; i++) {
+        char *kv = jstr(env, (jstring)(*env)->GetObjectArrayElement(env, envs, i));
+        if (!strncmp(kv, "NX_DEV_LOG=", 11) && kv[11] && g_dev_log_fd < 0)
+            g_dev_log_fd = open(kv + 11, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0666);
+        free(kv);
+    }
     char *lp = jstr(env, log); int lr = log_open(lp); free(lp);
     if (lr) return -2;
     for (jsize i = 0, n = (*env)->GetArrayLength(env, envs); i < n; i++) {   // the build first: every log says which build it came from
@@ -638,4 +645,18 @@ JNIEXPORT jstring JNICALL Java_dev_nxnative_android_Native_skipStatus(JNIEnv *en
     (void)cls; char buf[256] = "";
     if (nxhost_skip_status) nxhost_skip_status(buf, sizeof buf);
     return (*env)->NewStringUTF(env, buf);
+}
+#pragma weak nxhost_capture_frame
+#pragma weak nxhost_capture_status
+JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_captureFrame(JNIEnv *env, jclass cls, jstring path) {
+    (void)cls;
+    if (!nxhost_capture_frame || !path) return -1;
+    char *p = jstr(env, path);
+    int r = p ? nxhost_capture_frame(p) : -1;
+    free(p);
+    return r;
+}
+JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_captureStatus(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return nxhost_capture_status ? nxhost_capture_status() : 0;
 }

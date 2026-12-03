@@ -10,17 +10,52 @@ import android.view.Surface;
  */
 final class Native {
     private static String loaded;
+    private static String loadSource = "BUNDLED";
 
     private Native() {}
 
-    /** Loads the host of a game this APK runs (Profile). Throws IllegalStateException with a sentence for the user when it has none, or another game's is loaded */
+    static String loadSource() { return loadSource; }
+
+    /** Loads the host of a game this APK runs (Profile), checking /sdcard/Download/BananaNativeDev/libs/libnxhost_<titleId>.so first.
+     *  Throws IllegalStateException with a sentence for the user when it has none, or another game's is loaded */
     static synchronized void load(String titleId) {
         if (titleId.equals(loaded)) return;
         if (loaded != null) throw new IllegalStateException("this process runs the host of " + loaded + ", not " + titleId);
         String why = Profile.missing(titleId, null);
         if (why != null) throw new IllegalStateException(why);
+        DevFolder.ensure();
+        String hotErr = null;
+        boolean hotLoaded = false;
+        java.io.File override = DevFolder.libOverride(titleId);
+        if (override.isFile() && override.canRead() && NxApp.app != null) {
+            try {
+                java.io.File devDir = new java.io.File(NxApp.app.getFilesDir(), "dev_libs");
+                if (!devDir.isDirectory() && !devDir.mkdirs()) throw new java.io.IOException("cannot create " + devDir);
+                java.io.File dst = new java.io.File(devDir, "libnxhost_" + titleId + ".so");
+                java.io.File tmp = new java.io.File(devDir, "libnxhost_" + titleId + ".so.tmp");
+                try (java.io.InputStream in = new java.io.FileInputStream(override);
+                     java.io.OutputStream out = new java.io.FileOutputStream(tmp)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                tmp.setExecutable(true, false);
+                tmp.setReadable(true, false);
+                if (!tmp.renameTo(dst)) throw new java.io.IOException("rename failed");
+                dst.setExecutable(true, false);
+                dst.setReadable(true, false);
+                System.load(dst.getAbsolutePath());
+                hotLoaded = true;
+                loadSource = "HOT-SWAP (" + override.getAbsolutePath() + ")";
+            } catch (Throwable t) {
+                hotErr = t.getMessage();
+            }
+        }
         try {
-            System.loadLibrary("nxhost_" + titleId);
+            if (!hotLoaded) {
+                System.loadLibrary("nxhost_" + titleId);
+                loadSource = hotErr == null ? "BUNDLED" : "BUNDLED (hot-swap failed: " + hotErr + ")";
+            }
             System.loadLibrary("nxlaunch_" + titleId);
         } catch (UnsatisfiedLinkError e) {
             throw new IllegalStateException("The host of " + titleId + " cannot be loaded: " + e.getMessage());
@@ -180,4 +215,10 @@ final class Native {
     static native int ndsrStatus();
     /** The skipped-work warning (vka_exec.c nxhost_skip_status): "<percent> <causes>" once the replay skipped a large share of the game's draws for causes of the GPU driver or for shaders missing from the pack, "" before or when it is off; SkipNotice reads it */
     static native String skipStatus();
+
+    /** Queues an immediate single-frame NVN capture into path (plus path.live.png) on the very next frame. 0 = queued, -1 = busy/unavailable. */
+    static native int captureFrame(String path);
+
+    /** 0 = idle, 1 = queued/capturing, 2 = finished ok, -1 = finished with error. */
+    static native int captureStatus();
 }

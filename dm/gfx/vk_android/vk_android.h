@@ -36,3 +36,8 @@ __attribute__((visibility("default"))) int nxhost_overlay_state(void);
 // (DM_VK_DRIVER, read at the first call in the process: set it before). Its own instance, no device; callable before nxhost_main. 0 = facts written, 1 = an "error=" line
 // says why the facts stop there, -1 = no buffer
 __attribute__((visibility("default"))) int nxhost_vk_readiness(char *buf, int n);
+// On-demand single-frame NVN capture into path (plus path.live.png) on the very next frame (vka_capture.c).
+// nxhost_capture_frame returns 0 if queued, -1 on invalid path or if a capture is already in progress.
+// nxhost_capture_status returns 0 = idle, 1 = queued/capturing, 2 = finished ok, -1 = finished with error.
+__attribute__((visibility("default"))) int nxhost_capture_frame(const char *path);
+__attribute__((visibility("default"))) int nxhost_capture_status(void);

@@ -346,6 +346,13 @@
     <string name="game_on">On</string>
     <string name="game_one_draw_per_mesh">One draw per mesh</string>
     <string name="game_open_the_in_game_panel">Open the in-game panel</string>
+    <string name="game_dev_tab" translatable="false">Developer</string>
+    <string name="game_dev_capture_overlay" translatable="false">Show on-screen Capture button</string>
+    <string name="game_dev_capture_btn" translatable="false">Capture</string>
+    <string name="game_dev_capture_started" translatable="false">Capturing next frame…</string>
+    <string name="game_dev_capture_done" translatable="false">Captured: %1$s</string>
+    <string name="game_dev_capture_failed" translatable="false">Capture failed</string>
+    <string name="game_dev_folder_note" translatable="false">Dev folder: %1$s\nDrop .so in libs/, env overrides in env.txt, reads captures/ &amp; logs/</string>
     <string name="game_pause_on_return">Pause on return</string>
     <string name="game_pause_the_game">Pause the game</string>
     <string name="game_resume_the_game">Resume the game</string>
