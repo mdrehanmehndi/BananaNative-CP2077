@@ -1517,6 +1517,8 @@ uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, ui
         } else if (op == PI_OpConstantNull && len >= 3 && w[i + 2] < bound) {
             rt[w[i + 2]] = w[i + 1];
             if (w[i + 1] == t_f32 || w[i + 1] == t_v4f) is_zero_f[w[i + 2]] = 1;
+        } else if (op == OpVariable && len >= 4 && w[i + 2] < bound && (w[i + 3] == 6 || w[i + 3] == 4)) {
+            fn_var[w[i + 2]] = 1;
         } else if (op == OpVariable && len >= 4 && w[i + 2] < bound && w[i + 3] == PI_SCUniformConstant) {
             uint32_t vid = w[i + 2], pty = w[i + 1];
             rt[vid] = pty;
@@ -1617,9 +1619,11 @@ uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, ui
     for (int pass = 0; pass < 4; pass++) {
         for (size_t i = first_fn; i < nw;) {
             uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
-            if (op == OpStore && len >= 3 && w[i + 1] < bound && w[i + 2] < bound && fn_var[w[i + 1]] && bc_own[w[i + 2]]) bc_own[w[i + 1]] = bc_own[w[i + 2]];
+            if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4 && w[i + 2] < bound && w[i + 3] < bound && fn_var[w[i + 3]]) fn_var[w[i + 2]] = 1;
+            else if (op == OpStore && len >= 3 && w[i + 1] < bound && w[i + 2] < bound && fn_var[w[i + 1]] && bc_own[w[i + 2]]) bc_own[w[i + 1]] = bc_own[w[i + 2]];
             else if (op == OpLoad && len >= 4 && w[i + 2] < bound && w[i + 3] < bound && fn_var[w[i + 3]] && bc_own[w[i + 3]]) bc_own[w[i + 2]] = bc_own[w[i + 3]];
             else if (op == OpCopyObject && len >= 4 && w[i + 2] < bound && w[i + 3] < bound && bc_own[w[i + 3]]) bc_own[w[i + 2]] = bc_own[w[i + 3]];
+            else if (op == OpBitcast && len >= 4 && w[i + 1] < bound && is_int[w[i + 1]] && w[i + 2] < bound && w[i + 3] < bound && bc_own[w[i + 3]]) bc_own[w[i + 2]] = bc_own[w[i + 3]];
             else if (op == OpSelect && len >= 6 && w[i + 2] < bound) {
                 uint32_t o1 = w[i + 4] < bound ? bc_own[w[i + 4]] : 0, o2 = w[i + 5] < bound ? bc_own[w[i + 5]] : 0;
                 if (o1 || o2) bc_own[w[i + 2]] = o1 ? o1 : o2;
@@ -1636,12 +1640,14 @@ uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, ui
         for (uint32_t k = first_op; k < len; k++) {
             uint32_t id = w[i + k];
             if (id >= bound || !bc_own[id]) continue;
+            if (op == OpStore && k == 1 && fn_var[id]) continue;
             if (op == OpStore && k == 2 && w[i + 1] < bound && fn_var[w[i + 1]]) continue;
             if (op == OpLoad && k == 3 && fn_var[id]) continue;
+            if ((op == OpAccessChain || op == OpInBoundsAccessChain) && k == 3 && fn_var[id]) continue;
             if (op == OpCopyObject && k == 3) continue;
             if (op == OpSelect && (k == 4 || k == 5)) continue;
             if (op == 245 && ((k - 3) & 1) == 0) continue;
-            if (op == OpBitcast && k == 3 && w[i + 1] < bound && (w[i + 1] == t_f32 || w[i + 1] == t_v4f)) continue;
+            if (op == OpBitcast && k == 3 && w[i + 1] < bound && (w[i + 1] == t_f32 || w[i + 1] == t_v4f || is_int[w[i + 1]])) continue;
             st[bc_own[id] - 1].int_u++;
         }
         i += len;

@@ -9,6 +9,7 @@
 // The path's folder is made when missing. A capture is game data: it stays on the phone or in the game's work folder, never in the repository
 #if defined(__ANDROID__)
 #include "vka_capture.h"
+#include "vk_android.h"
 #include "../nvn/nvn_hmap.h"
 #include "../../host/plat/plat.h"
 #include <errno.h>
@@ -620,7 +621,7 @@ void nvn_cap_submit(int n, const uint64_t *h) {
     g_cap_cur_submit = ++g_cap_submit;
     if (!g_cap_active) {
         mkdir_p(g_cap_path);
-        if (!cap_open(&g_cap_w, g_cap_path)) { CRED("cannot write %s (errno %d): capture off", g_cap_path, errno); g_cap_done = 1; return; }
+        if (!cap_open(&g_cap_w, g_cap_path)) { CRED("cannot write %s (errno %d): capture off", g_cap_path, errno); g_cap_done = 1; if (atomic_load(&g_cap_status) == 1) atomic_store(&g_cap_status, -1); return; }
         setvbuf(g_cap_w.f, NULL, _IOFBF, 8u << 20);
         g_cap_active = 1;
         CLOG("frame %d: capture starts (%.1f s into the run)", g_cap_frame, (t0 - g_t0_ns) / 1e9);
@@ -707,7 +708,7 @@ void nvn_cap_present(const tex_t *t, const int crop[4]) {
         return;
     }
     if (!g_cap_active || g_cap_presents != (uint64_t)g_cap_frame) {
-        if (g_cap_presents >= (uint64_t)g_cap_frame && !g_cap_active) { CRED("frame %d presented without a submit: nothing captured", g_cap_frame); g_cap_done = 1; }
+        if (g_cap_presents >= (uint64_t)g_cap_frame && !g_cap_active) { CRED("frame %d presented without a submit: nothing captured", g_cap_frame); g_cap_done = 1; if (atomic_load(&g_cap_status) == 1) atomic_store(&g_cap_status, -1); }
         return;
     }
     uint64_t t0 = now_ns();
@@ -736,7 +737,7 @@ void nvn_cap_present(const tex_t *t, const int crop[4]) {
         g_cap_failed || !ok ? "[RED] " : "", g_cap_frame, g_cap_submit, (unsigned long long)g_cap_segs, g_cap_nreg, g_cap_ntex, (unsigned long long)g_cap_tex_n, g_cap_tex_bytes / 1048576.0,
         (unsigned long long)g_cap_tex_skip, (unsigned long long)g_cap_unmapped, (unsigned long long)g_cap_gone, (unsigned long long)g_cap_nostore, raw / 1048576.0, p.capture_ms, g_cap_path, ok ? "" : " (write failed)", hex, p.width, p.height, p.pixfmt);
     g_cap_active = 0; g_cap_done = 1;
-    if (atomic_load(&g_cap_status) == 1) atomic_store(&g_cap_status, (!g_cap_failed && ok) ? 2 : -1);
+    if (atomic_load(&g_cap_status) == 1) atomic_store(&g_cap_status, ok ? 2 : -1);
     if (atomic_exchange(&g_cap_req, 0)) {
         cap_reset_state();
         pthread_mutex_lock(&g_cap_req_mu);
