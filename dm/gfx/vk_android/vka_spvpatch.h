@@ -52,3 +52,7 @@ uint32_t *vka_spv_input_remap(const uint32_t *w, size_t nw, uint64_t map, size_t
 // (mirroring tex_binding so float and uint32 pool OpVariables never alias the same binding), while img_binding accesses stay on img_binding.
 // NULL with empty err when no integer pool site is found
 uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_binding, uint32_t img_binding, uint32_t utex_binding, size_t *out_nw, int *sites, char *err, size_t errn);
+
+// Optimize 32-lane unrolled OpGroupNonUniformShuffle reductions (to 5x OpGroupNonUniformShuffleXor) and firstActiveLane broadcasts (to OpGroupNonUniformBroadcastFirst).
+// Avoids Turnip/ir3's 32-iteration rotate loops. Returns malloc'd copy (*out_nw words), or NULL if nothing changed.
+uint32_t *vka_spv_shuffle_opt(const uint32_t *w, size_t nw, int allow_bc, size_t *out_nw, int *n_red, int *n_bc, char *err, size_t errn);

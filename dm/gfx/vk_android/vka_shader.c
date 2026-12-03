@@ -413,6 +413,14 @@ static void gs_fill(uint64_t key, int stage, uint32_t **w, size_t *nb) {
 // The library's words for a module, made ready for this device: subgroups of one lane where the stage has none (single_lane), a geometry shader's empty runs filled (gs_fill)
 static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {
     if (e->flags & DMSH_VK_F_SUBGROUP) single_lane(key, e->stage, w, nb);
+    if ((e->flags & DMSH_VK_F_SUBGROUP) && !runs_one_lane(key, e->stage) && VKA_ENV("DM_VK_SHUFFLE_OPT", V.driver_id == VK_DRIVER_ID_MESA_TURNIP)) {
+        size_t on = 0; int nr = 0, nb_ = 0; char err[160] = "";
+        uint32_t *o = vka_spv_shuffle_opt(*w, *nb / 4, 0, &on, &nr, &nb_, err, sizeof err);
+        if (o) {
+            static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VLOG("shader %016llx: shuffle opt (%d reductions -> 5x ShuffleXor, %d broadcasts -> BroadcastFirst)", (unsigned long long)key, nr, nb_);
+            free(*w); *w = o; *nb = on * 4;
+        }
+    }
     gs_fill(key, e->stage, w, nb);
 }
 // A library module's words. With the mesh draws drawn through compute (V.memu, vka_memu.c), a pixel shader of per-primitive inputs is only ever drawn behind the generated
