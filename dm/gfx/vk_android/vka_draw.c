@@ -49,6 +49,7 @@ static uint64_t g_skip_dev[VKS_N];   // the skips the warning counts by cause (v
 // when the run-time layer cannot supply it (DM_VK_LAYER=0 or no layer folder): with the layer on, a missing shader is requested and made while the game runs, so its draws
 // are skipped for a while and nobody is told to prepare the game again
 int vka_layer_on(void);
+uint64_t vka_frame(void);
 #define SKIP_COUNT(bad) do { if (!((bad) & VKA_BAD_MISSING)) g_skip_dev[VKS_SHADER]++; else if (!vka_layer_on()) g_skip_dev[VKS_MISSING]++; } while (0)
 static uint32_t g_claim_words;   // the draw's claim words (an upper bound of its primitives): 0 = its geometry shader takes no claim
 #define SKIPD(c, ...) do { g_skip_dev[c]++; SKIP(__VA_ARGS__); } while (0)   // (SKIP, counted as a device cause)
@@ -616,7 +617,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
     if (PC.n && !rt_same(rt, has_rt, &PC.rt, 1)) pc_flush();                             // clears of other targets: done before
     VkRenderingAttachmentInfo ca[8], da = {0}, sa; uint32_t w = UINT32_MAX, h = UINT32_MAX, layers = UINT32_MAX, samples = 0;
     vka_img *fb_im[9]; uint32_t fb_lv[9]; int nfb = 0;   // the attachments' images and levels (vka_tex_feedback)
-    vka_img *s_im[9] = {0}; uint32_t s_lv[9] = {0}, s_nl[9] = {0};   // per colour slot and the depth / stencil target (8): for a classic pass's framebuffer
+    vka_img *s_im[9] = {0}; uint32_t s_lv[9] = {0}, s_nl[9] = {0}, s_l0[8] = {0};   // per colour slot and the depth / stencil target (8): for a classic pass's framebuffer
     memset(&R, 0, sizeof R);
     if (has_rt) R.rt = *rt; R.has_rt = has_rt;
     int n = has_rt ? (rt->n < 8 ? rt->n : 8) : 0;
@@ -643,7 +644,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         vka_tex_own(im, g_cb);   // (a zero-shared image gets memory of its own before it is drawn into: no pass is open here)
         VkImageView v = vka_view(im, f.view, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, lv, 1, l0, nl, NULL);
         if (!v) continue;
-        ca[i].imageView = v; R.cf[i] = f.view; R.ckind[i] = f.kind; samples = im->samples; fb_im[nfb] = im; fb_lv[nfb++] = lv; s_im[i] = im; s_lv[i] = lv; s_nl[i] = nl;
+        ca[i].imageView = v; R.cf[i] = f.view; R.ckind[i] = f.kind; samples = im->samples; fb_im[nfb] = im; fb_lv[nfb++] = lv; s_im[i] = im; s_lv[i] = lv; s_nl[i] = nl; s_l0[i] = l0;
         R.cim[R.nci] = im; R.clv[R.nci] = lv; R.cl0[R.nci++] = l0;
         rt_peek("colour", i, t, im, lv, l0, nl);
         uint32_t lw = im->w >> lv ? im->w >> lv : 1, lh = im->h >> lv ? im->h >> lv : 1;
@@ -701,7 +702,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         int whole = att && !c->rc.offset.x && !c->rc.offset.y && c->rc.extent.width == w && c->rc.extent.height == h && e.width == w && e.height == h;
         int inarea = att && (uint32_t)c->rc.offset.x + c->rc.extent.width <= w && (uint32_t)c->rc.offset.y + c->rc.extent.height <= h;
         if (whole && !nlate) {   // (after a late one it would come first: late too)
-            if (ci >= 0) { ca[ci].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[ci].clearValue = c->in; }
+            if (ci >= 0) { ca[ci].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[ci].clearValue = c->in; if (s_im[ci]) vka_nan_clear(s_im[ci]->serial, s_lv[ci], s_l0[ci], s_nl[ci]); }
             else { if (c->asp & VK_IMAGE_ASPECT_DEPTH_BIT) { da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil.depth = c->in.depthStencil.depth; }
                    if (c->asp & VK_IMAGE_ASPECT_STENCIL_BIT) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil.stencil = c->in.depthStencil.stencil; } }
         } else if (inarea) late[nlate++] = c;
@@ -775,7 +776,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
       g_zlog_pass = zl && dp && w >= (uint32_t)zmin && h >= (uint32_t)zmin;
       if (g_zlog_pass && zlog_room()) VLOG("zlog pass %llu begin %ux%ux%u depth serial %llu VkFormat %d %s, %d late clears, %d colour targets, stencil %d, %s", (unsigned long long)vka_n_rp, w, h, layers,
                                            (unsigned long long)rt->depth->serial, R.df, dp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "CLEAR" : "LOAD", nlate, n, sp != NULL, R.classic ? "render pass" : "dynamic rendering"); }
-    for (int k = 0; k < nlate; k++) { VkClearAttachment c = {late[k]->asp, late[k]->ci >= 0 ? (uint32_t)late[k]->ci : 0, late[k]->in}; VkClearRect cr = {late[k]->rc, 0, layers}; vk.vkCmdClearAttachments(g_cb, 1, &c, 1, &cr); }
+    for (int k = 0; k < nlate; k++) { VkClearAttachment c = {late[k]->asp, late[k]->ci >= 0 ? (uint32_t)late[k]->ci : 0, late[k]->in}; VkClearRect cr = {late[k]->rc, 0, layers}; vk.vkCmdClearAttachments(g_cb, 1, &c, 1, &cr); if (late[k]->whole && late[k]->ci >= 0 && s_im[late[k]->ci]) vka_nan_clear(s_im[late[k]->ci]->serial, s_lv[late[k]->ci], s_l0[late[k]->ci], s_nl[late[k]->ci]); }
     PC.n = 0;
     return 1;
 }
@@ -836,6 +837,7 @@ int vka_rp_clear(const p_set_rt *rt, int has_rt, const vka_dstate *d, const vka_
     VkClearAttachment ca = {c->asp, ci >= 0 ? (uint32_t)ci : 0, c->in}; VkClearRect cr = {rc, 0, nl};
     vka_oq_pass_end();   // a clear adds no samples on NVN: outside any occlusion query (the next draw begins another)
     vk.vkCmdClearAttachments(g_cb, 1, &ca, 1, &cr);
+    if (c->whole && ci >= 0 && c->im) vka_nan_clear(c->im->serial, c->lv, c->l0, c->nl);
     if (c->asp & VK_IMAGE_ASPECT_DEPTH_BIT) { g_zs.ncl++; if (g_zlog_pass && zlog_room()) VLOG("zlog depth clear inside pass %llu: %.6f at %d,%d %ux%u", (unsigned long long)vka_n_rp, c->in.depthStencil.depth, rc.offset.x, rc.offset.y, rc.extent.width, rc.extent.height); }
     return 1;
 }
@@ -2630,9 +2632,9 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         else if (ds) R.dread = 1;
     }
     if (sh[1] && sh[1]->key == 0x53c8ba46ed9e6078ULL && !d->rast_discard && vka_nan_trap_on()) {
-        uint64_t fr = vka_frame();
+        uint64_t fr = vka_frame(), tf = vka_nan_trap_from(), pfrom = tf ? tf : 1500;
         static uint64_t last_fr; static int n_probes;
-        if (fr >= 1500 && n_probes < 3 && (!last_fr || fr >= last_fr + 300)) {
+        if (fr >= pfrom && n_probes < 3 && (!last_fr || fr >= last_fr + 300)) {
             last_fr = fr; n_probes++;
             vka_img *ims[64]; int bs[64], ts[64], m = 0;
             for (int i = 0; i < g_wk.n[1] && m < 64; i++) {
@@ -3539,7 +3541,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     if (vka_nan_on()) {   // DM_VK_NANSCAN: the storage images this dispatch wrote
         vka_img *ims[32]; int m = 0;
         for (int i = 0; i < g_wk.n[5] && m < 32; i++) if (g_wk.r[5][i].what == VKA_R_IMG && g_wk.r[5][i].tid) ims[m++] = vka_tex_id_img(g_wk.r[5][i].tid, g_cb);
-        if (vka_nan_trap_on() && sh[5]->e) {
+        if (vka_nan_trap_on() && sh[5]->e && vka_frame() >= vka_nan_trap_from()) {
             int has_pool = 0;
             for (uint16_t bi = 0; bi < sh[5]->e->bind_count && !has_pool; bi++)
                 if (sh[5]->b[bi].kind == DMSH_VK_KIND_IMG_POOL) has_pool = 1;

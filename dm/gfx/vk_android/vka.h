@@ -614,6 +614,8 @@ void vka_draw_force(int on);   // draws on whatever the memory (the selftest, wh
 // DM_VK_NANSCAN (vka_nanscan.c): NaN / infinite texels in each pass's float attachments, logged with the pass's shaders
 int vka_nan_on(void);
 int vka_nan_trap_on(void);
+uint64_t vka_nan_trap_from(void);
+void vka_nan_clear(uint64_t serial, uint32_t lv, uint32_t l0, uint32_t nl);
 // The command encoder thread (vka_enc.c, DM_VK_ENC): the replay thread's vkCmd* calls into its command buffer, made on a thread of their own
 void vka_enc_install(void);                 // vka_dev.c: the vk table's vkCmd* entries go through the encoder
 // The game's barriers between compute dispatches (vka_gbar.c): a compute-to-compute barrier instead of a full one where only dispatches follow (DM_VK_BAR_NARROW)
