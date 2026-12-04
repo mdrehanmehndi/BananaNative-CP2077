@@ -483,13 +483,20 @@ void vka_rp_end(void) {
     ub_flush();          // inline uniform updates deferred during the pass: copied into placed guest RAM
     R.on = 0; vka_tex_feedback(NULL, NULL, 0);
     vka_crumb(g_cb, CR_PASS_END, (uint64_t)R.area.extent.width << 32 | R.area.extent.height);   // DM_VK_CRUMBS=2
-    if (VKA_ENV("DM_VK_FIX_MIPGEN", 1)) {
+    int mg = VKA_ENV("DM_VK_FIX_MIPGEN", 1);
+    if (mg) {
         for (int i = 0; i < R.nci; i++) {
             vka_img *im = R.cim[i];
-            if (im && im->d.format == 0x3f && im->levels == 7 && im->w == 128 && im->h == 128 && R.clv[i] == 0 &&
-                (im->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) == (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            int hit = 0;
+            if (mg >= 2) {
+                hit = im && im->f.kind == 0 && im->f.bw == 1 && im->levels > 1 && im->d.target != NVN_TEXTURE_TARGET_3D &&
+                      (R.clv[i] == 0 || R.clv[i] == im->levels - 1);
+            } else {
+                hit = im && im->d.format == 0x3f && im->levels == 7 && im->w == 128 && im->h == 128 && R.clv[i] == 0;
+            }
+            if (hit && (im->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) == (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
                 static int mg_log;
-                if (mg_log++ < 4) VLOG("fix mipgen: serial %llu %ux%u levels %u layer %u", (unsigned long long)im->serial, im->w, im->h, im->levels, R.cl0[i]);
+                if (mg_log++ < 8) VLOG("fix mipgen: serial %llu %ux%u levels %u layer %u (triggered at lv %u)", (unsigned long long)im->serial, im->w, im->h, im->levels, R.cl0[i], R.clv[i]);
                 for (uint32_t lv = 1; lv < im->levels; lv++) {
                     vka_barrier(g_cb);
                     int32_t sw = (int32_t)(im->w >> (lv - 1)); if (sw < 1) sw = 1;
