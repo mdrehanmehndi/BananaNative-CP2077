@@ -2629,6 +2629,33 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         if ((ds && R.rt_cont) || (dw_ && R.dread)) vka_rp_end();
         else if (ds) R.dread = 1;
     }
+    if (sh[1] && sh[1]->key == 0x53c8ba46ed9e6078ULL && !d->rast_discard && vka_nan_trap_on()) {
+        uint64_t fr = vka_frame();
+        static uint64_t last_fr; static int n_probes;
+        if (fr >= 1500 && n_probes < 3 && (!last_fr || fr >= last_fr + 300)) {
+            last_fr = fr; n_probes++;
+            vka_img *ims[64]; int bs[64], ts[64], m = 0;
+            for (int i = 0; i < g_wk.n[1] && m < 64; i++) {
+                const vka_res *xr = &g_wk.r[1][i];
+                if (xr->what != VKA_R_BUF || (xr->binding != 259 && xr->binding != 260 && xr->binding != 261)) continue;
+                uint32_t words[64]; int nw = xr->size && xr->size < 256 ? (int)(xr->size / 4) : 64;
+                if (!cpu_read(xr->addr, words, (size_t)nw * 4)) continue;
+                for (int w = 0; w < nw && m < 64; w++) {
+                    int tid = (int)(words[w] & 0xFFFFFu);
+                    if (!tid) continue;
+                    int dup = 0; for (int j = 0; j < m; j++) if (ts[j] == tid) { dup = 1; break; }
+                    if (dup) continue;
+                    vka_img *im = vka_tex_id_img(tid, g_cb);
+                    if (!im || im->f.kind != 0 || im->samples > 1 || !(im->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) continue;
+                    ims[m] = im; bs[m] = (int)xr->binding; ts[m++] = tid;
+                    VLOG("NAN_TRAP_PROBE: frame %llu 53c8ba46ed9e6078 sb %u tid %d (%#x) -> serial %llu fmt %#x target %d %ux%ux%u lv %u ly %u",
+                         (unsigned long long)fr, xr->binding, tid, (unsigned)tid, (unsigned long long)im->serial, im->d.format, im->d.target, im->w, im->h, im->depth, im->levels, im->layers);
+                }
+            }
+            if (m) { vka_rp_end(); vka_nan_inputs(g_cb, ims, bs, ts, m, 0); }
+            else VLOG("NAN_TRAP_PROBE: frame %llu 53c8ba46ed9e6078: 0 float texture IDs found in sb 259..261", (unsigned long long)fr);
+        }
+    }
     uint64_t tstats = 0;   // DM_VK_TEX_STATS: this draw's fragment shader, its inputs' level 0 scanned and logged
     if (sh[1] && !d->rast_discard && ((vka_nan_on() >= 2 && vka_nan_probe(sh[1]->key)) || (vka_texstats_probe(sh[1]->key) && (tstats = sh[1]->key)))) {   // DM_VK_NANSCAN_FS: this draw's sampled textures, scanned before it
         char why[8]; int n = vka_walk(&d->b, 1, sh[1]->e, sh[1]->b, sh[1]->lib->h->ssbo_align, 0, rd_cb, NULL, g_res, 512, NULL, why, sizeof why), m = 0;
@@ -3512,6 +3539,15 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     if (vka_nan_on()) {   // DM_VK_NANSCAN: the storage images this dispatch wrote
         vka_img *ims[32]; int m = 0;
         for (int i = 0; i < g_wk.n[5] && m < 32; i++) if (g_wk.r[5][i].what == VKA_R_IMG && g_wk.r[5][i].tid) ims[m++] = vka_tex_id_img(g_wk.r[5][i].tid, g_cb);
+        if (vka_nan_trap_on() && sh[5]->e) {
+            int has_pool = 0;
+            for (uint16_t bi = 0; bi < sh[5]->e->bind_count && !has_pool; bi++)
+                if (sh[5]->b[bi].kind == DMSH_VK_KIND_IMG_POOL) has_pool = 1;
+            if (has_pool && m < 32) {
+                int cap = (32 - m) < 16 ? (32 - m) : 16;
+                m += vka_tex_storage_pool_imgs(ims + m, cap);
+            }
+        }
         vka_nan_dispatch(g_cb, sh[5]->key, ims, m);
     }
     g_dispatches++;

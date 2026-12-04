@@ -59,6 +59,10 @@ int vka_nan_on(void) {
     if (g_nanscan) return g_nanscan;
     return (g_trap && !atomic_load_explicit(&g_trap_disarmed, memory_order_relaxed)) ? 1 : 0;
 }
+int vka_nan_trap_on(void) {
+    vka_nan_on();
+    return g_trap && !atomic_load_explicit(&g_trap_disarmed, memory_order_relaxed);
+}
 // DM_VK_NANSCAN=2, after a draw: 1 = end the Vulkan pass now for a scan (the game's pass goes on)
 int vka_nan_split(vka_img *const *ims, int n) {
     uint32_t i = g_pdraws;   // the draws of the game's pass so far
@@ -216,6 +220,8 @@ int vka_texstats_desc_new(uint64_t fs, int bind, int tid) {
 void vka_nan_inputs(VkCommandBuffer cb, vka_img *const *ims, const int *binds, const int *tids, int n, uint64_t stats) {
     batch_t *b = &g_b[g_bi % NBATCH];
     if (!ready()) return;
+    uint64_t pvs0 = g_pvs[0], pfs0 = g_pfs[0]; uint32_t pn0 = g_pn;
+    if (g_trap && !stats && !g_probe) { g_pvs[0] = 0; g_pfs[0] = 0x53c8ba46ed9e6078ULL; g_pn = 1; }
     int any = 0;
     for (int i = 0; i < n; i++) {
         vka_img *im = ims[i];
@@ -225,7 +231,8 @@ void vka_nan_inputs(VkCommandBuffer cb, vka_img *const *ims, const int *binds, c
         for (uint32_t lv = 0; lv < nlv && lv < 14; lv++) for (uint32_t l = 0; l < nl && l < 6; l++) any |= scan_one(cb, b, im, lv, l, g_pass, binds[i], tids[i], stats);
     }
     if (any) vka_barrier(cb);
-    if (stats) return;
+    g_pvs[0] = pvs0; g_pfs[0] = pfs0; g_pn = pn0;
+    if (stats || g_trap) return;
     static _Atomic int k; if (atomic_fetch_add(&k, 1) < 2) VLOG("NaN scan: frame %llu: %d inputs of fragment shader %016llx scanned before its first draw (only those with NaN / infinite texels are logged)", (unsigned long long)vka_frame(), n, (unsigned long long)g_probe);
 }
 // After a pass ends (its writes made visible by the caller's barrier): one dispatch per float colour attachment
@@ -290,6 +297,12 @@ static void report(void *arg) {
         }
         if (!r->nan && !r->inf) continue;
         if (c->bind >= 0) {
+            if (g_trap && !g_nanscan) {
+                uint64_t fkey = g_probe ? g_probe : (c->nkeys ? c->fs[0] : 0);
+                VLOG("NAN_TRAP_INPUT: frame %llu pass %u (%016llx): bind %d tid %d serial %llu (fmt %#x %ux%ux%u lv %u ly %u): %u NaN + %u Inf",
+                     (unsigned long long)c->frame, c->pass, (unsigned long long)fkey, c->bind, c->tid, (unsigned long long)c->serial, c->fmt, c->w, c->h, c->dz ? c->dz : 1, c->lv, c->layer, r->nan, r->inf);
+                continue;
+            }
             if (atomic_fetch_add(&g_lines, 1) >= g_maxl) return;
             VLOG("NaN scan: frame %llu pass %u (fragment %016llx): input binding %d texture ID %d serial %llu (format %#x %ux%u level %u layer %u): %u NaN + %u infinite texels, first at (%u, %u)",
                  (unsigned long long)c->frame, c->pass, (unsigned long long)g_probe, c->bind, c->tid, (unsigned long long)c->serial, c->fmt, c->w, c->h, c->lv, c->layer, r->nan, r->inf, r->first & 0xffff, r->first >> 16);

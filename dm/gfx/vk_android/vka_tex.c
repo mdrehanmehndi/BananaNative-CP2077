@@ -1836,15 +1836,16 @@ static void img_limit_update(uint64_t cur_frame) {   // caller holds g_tmu
         }
         in.ws_bytes = img_ws_bytes(cur_frame);
     }
-    if (env > 0) g_psi.pressed = 0;   // (DM_VK_IMG_LIMIT_MB replaces the limit: pressure is not measured, so its state must not stay pressed: 15-frame updates, no margin)
-    int was = g_psi.pressed, pressed = env <= 0 ? vktl_psi_update(&g_psi, &cfg, in.psi_some10, in.mem_total, in.mem_avail) : 0;
+    int no_press = VKA_ENV("DM_VK_IMG_NO_PRESSURE_EVICT", 0);
+    if (env > 0 || no_press) g_psi.pressed = 0;   // (DM_VK_IMG_LIMIT_MB replaces the limit: pressure is not measured, so its state must not stay pressed: 15-frame updates, no margin)
+    int was = g_psi.pressed, pressed = (env <= 0 && !no_press) ? vktl_psi_update(&g_psi, &cfg, in.psi_some10, in.mem_total, in.mem_avail) : 0;
     uint64_t lim = env > 0 ? (uint64_t)env << 20 : vktl_limit(&in, &cfg, pressed), old = g_img_lim;
     // The profile's low-RAM ceiling (low_ram_img_cache_max_mb, vka_lowram.h): on top of the measured limit, which still acts below it; DM_VK_IMG_LIMIT_MB replaces both
     uint64_t measured = lim, ceil_mb = env <= 0 && DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB && vka_low_ram() ? DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB : 0;
     lim = vklr_ceiling(lim, ceil_mb << 20);
     // The state vktl_pressure_limit gives RAM back in, and so the one vktl_evictable may take a GPU-written image in: the policy's own shrink mark, not a literal. With the
     // pressure term off there is no such state, so the gate stays shut, as the build before this rule had it
-    g_psi_shrink = env <= 0 && cfg.psi == 1 && pressed && in.psi_some10 >= cfg.shrink;
+    g_psi_shrink = env <= 0 && !no_press && cfg.psi == 1 && pressed && in.psi_some10 >= cfg.shrink;
     if (pressed != was) {
         static _Atomic int np;
         if (atomic_fetch_add(&np, 1) < 32) VLOG("image cache: memory pressure %.1f %% (some avg10): %s, limit %llu MiB, images %.0f MiB (working set %.0f MiB, MemAvailable %.0f MiB, reserve %.0f MiB)", in.psi_some10 < 0 ? 0 : in.psi_some10,
@@ -2698,7 +2699,9 @@ static void treg(int id, const tex_t *t, const view_t *v, int img) {
     if (id < 0 || id >= (1 << 20)) return;
     pthread_mutex_lock(&g_tmu);
     if (id >= g_ntreg) { int n = g_ntreg ? g_ntreg : 1024; while (n <= id) n *= 2; g_treg = realloc(g_treg, (size_t)n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (size_t)(n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
-    treg_ent *e = &g_treg[id]; e->t = *t; e->has_v = v != NULL; if (v) e->v = *v; e->img = (uint8_t)img; e->pgen = nvn_pool_live(t->pool, NULL, NULL);
+    treg_ent *e = &g_treg[id];
+    if (g_pfb_st && e->t.serial != t->serial) g_pfb_st[id] = 0;
+    e->t = *t; e->has_v = v != NULL; if (v) e->v = *v; e->img = (uint8_t)img; e->pgen = nvn_pool_live(t->pool, NULL, NULL);
     dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, 1 << 20, id);
     if (!g_tver) g_tver = calloc(1 << 20, sizeof *g_tver);
     if (g_tver) atomic_fetch_add_explicit(&g_tver[id], 1, memory_order_release);
@@ -2708,6 +2711,20 @@ static void treg(int id, const tex_t *t, const view_t *v, int img) {
 }
 int vka_tex_id_is_buffer(int id) {   // (no lock: the draw path asks it for every texture binding)
     return id > 0 && id < (1 << 20) && g_tisbuf && atomic_load_explicit(&g_tisbuf[id], memory_order_acquire);
+}
+int vka_tex_storage_pool_imgs(vka_img **out, int max) {
+    if (!out || max <= 0) return 0;
+    uint64_t cur = vka_frame(); int n = 0;
+    pthread_mutex_lock(&g_tmu);
+    for (int i = g_nlive - 1; i >= 0 && n < max; i--) {
+        vka_img *im = g_live[i];
+        if (!im || im->f.kind != 0 || im->samples > 1 || !im->gpu_owned) continue;
+        if (!(im->usage & VK_IMAGE_USAGE_STORAGE_BIT) || !(im->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) continue;
+        if (cur > 1 && im->wr_frame + 1 < cur && im->last_frame + 1 < cur) continue;
+        out[n++] = im;
+    }
+    pthread_mutex_unlock(&g_tmu);
+    return n;
 }
 void mtl_reg_tex(int id, const tex_t *t, const view_t *v) { treg(id, t, v, 0); }
 void mtl_reg_image(int id, const tex_t *t, const view_t *v) { treg(id, t, v, 1); }
