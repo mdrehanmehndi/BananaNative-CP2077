@@ -550,8 +550,12 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     if (ubwc && f->kind <= 2) { VkFormat x[VKFL_MAX]; pthread_mutex_lock(&g_vlmu); im->fl.nx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE); pthread_mutex_unlock(&g_vlmu); for (int k = 0; k < im->fl.nx; k++) im->fl.x[k] = (uint32_t)x[k]; }   // learned view formats
     if (ubwc) im->fl.alt = (uint32_t)alt; else im->fl.any = f->kind <= 2;
     if (ubwc && f->kind <= 2 && !compressed(f)) {
-        VkFormat ex[4] = {class_twin(f->vk, 1), 0, 0, 0}; int ne = 1;
+        VkFormat ex[6] = {class_twin(f->vk, 1), 0, 0, 0, 0, 0}; int ne = 1;
         if (f->vk == 37 || f->vk == 64 || f->vk == 122 || f->vk == 123) ex[ne++] = VK_FORMAT_R32_UINT;
+        if (im->levels == 1) {
+            if (f->vk == 122) { ex[ne++] = (VkFormat)37; ex[ne++] = (VkFormat)83; }
+            else if (f->vk == 37 || f->vk == 83) { ex[ne++] = (VkFormat)122; }
+        }
         for (int ei = 0; ei < ne; ei++) if (ex[ei] && !vkfl_has(&im->fl, (uint32_t)f->vk, (uint32_t)ex[ei]) && im->fl.nx < VKFL_MAX) im->fl.x[im->fl.nx++] = (uint32_t)ex[ei];
     }
     uint32_t fls[2 + VKFL_MAX]; int nfl = ubwc ? vkfl_entries(&im->fl, (uint32_t)f->vk, fls) : 0;   // (own format first, no UNDEFINED entry)

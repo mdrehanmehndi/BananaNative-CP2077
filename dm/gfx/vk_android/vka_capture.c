@@ -13,6 +13,7 @@
 #include "../nvn/nvn_hmap.h"
 #include "../../host/plat/plat.h"
 #include <errno.h>
+#include <pthread.h>
 #include <math.h>
 #include <libgen.h>
 #include <stdio.h>
@@ -250,9 +251,21 @@ static int nvn_cap_enabled(void) {
     return 1;
 }
 static uint64_t cap_hash_block(const uint8_t *p, size_t n) {
-    uint64_t h = 0x9E3779B97F4A7C15ull ^ n, v; size_t i = 0;
-    for (; i + 8 <= n; i += 8) { memcpy(&v, p + i, 8); h = (h ^ v) * 0xff51afd7ed558ccdull; h ^= h >> 32; }
+    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ n, h1 = 0xBF58476D1CE4E5B9ull, h2 = 0x94D049BB133111EBull, h3 = 0xD6E8FEB86659FD93ull;
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        uint64_t v0, v1, v2, v3;
+        memcpy(&v0, p + i, 8); memcpy(&v1, p + i + 8, 8);
+        memcpy(&v2, p + i + 16, 8); memcpy(&v3, p + i + 24, 8);
+        h0 = (h0 ^ v0) * 0xff51afd7ed558ccdull;
+        h1 = (h1 ^ v1) * 0xc4ceb9fe1a85ec53ull;
+        h2 = (h2 ^ v2) * 0xff51afd7ed558ccdull;
+        h3 = (h3 ^ v3) * 0xc4ceb9fe1a85ec53ull;
+    }
+    uint64_t h = (h0 ^ (h0 >> 32)) ^ ((h1 ^ (h1 >> 32)) * 0x9E3779B97F4A7C15ull) ^ (h2 ^ (h2 >> 32)) ^ ((h3 ^ (h3 >> 32)) * 0xBF58476D1CE4E5B9ull);
+    for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, p + i, 8); h = (h ^ v) * 0xff51afd7ed558ccdull; h ^= h >> 32; }
     for (; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
     return h;
 }
 static void cap_fail(const char *why) { if (!g_cap_failed++) CRED("%s: the capture is incomplete", why); }
@@ -593,24 +606,56 @@ static void cap_reg_write(uint32_t submit) {
         cap_put_region(submit, &hh, (const void *)(uintptr_t)r->lo);
     }
 }
+typedef struct { const uint8_t *base; uint64_t size; uint64_t *hash; uint8_t *dirty; size_t b0, b1; } cap_mt_job;
+static void *cap_mt_worker(void *arg) {
+    cap_mt_job *j = (cap_mt_job *)arg;
+    for (size_t k = j->b0; k < j->b1; k++) {
+        uint64_t o = (uint64_t)k * 4096; size_t len = (size_t)MIN(4096, j->size - o);
+        uint64_t h = cap_hash_block(j->base + o, len);
+        if (h != j->hash[k]) { j->hash[k] = h; j->dirty[k] = 1; } else j->dirty[k] = 0;
+    }
+    return NULL;
+}
 static void cap_mem(uint32_t submit) {
     cap_reg_write(submit);
     cap_buf b = {0};
     for (uint32_t i = 0; i < g_cap_nreg; i++) {
         cap_region *r = &g_cap_reg[i]; size_t nb = (size_t)((r->size + 4095) / 4096);
-        for (size_t k = 0; k < nb;) {
-            uint64_t o = (uint64_t)k * 4096; size_t len = (size_t)MIN(4096, r->size - o);
-            uint64_t h = cap_hash_block((const uint8_t *)(uintptr_t)r->lo + o, len);
-            if (h == r->hash[k]) { k++; continue; }
-            size_t k1 = k; uint64_t end = o;
-            while (k1 < nb) { uint64_t o1 = (uint64_t)k1 * 4096; size_t l1 = (size_t)MIN(4096, r->size - o1); uint64_t h1 = cap_hash_block((const uint8_t *)(uintptr_t)r->lo + o1, l1);
-                if (h1 == r->hash[k1]) break; r->hash[k1] = h1; end = o1 + l1; k1++; }
-            struct { uint32_t region, pad; uint64_t off, len; } d = {g_cap_rid[i], 0, o, end - o};
-            cap_buf_put(&b, &d, sizeof d); cap_buf_put(&b, (const uint8_t *)(uintptr_t)r->lo + o, (size_t)(end - o));
-            k = k1;
+        if (!nb || !r->hash) continue;
+        uint8_t *dirty = (nb >= 256) ? (uint8_t *)malloc(nb) : NULL;
+        if (dirty) {
+            enum { NT = 4 };
+            pthread_t th[NT]; int ok[NT] = {0}; cap_mt_job job[NT];
+            for (int t = 0; t < NT; t++) {
+                job[t] = (cap_mt_job){(const uint8_t *)(uintptr_t)r->lo, r->size, r->hash, dirty, (nb * (size_t)t) / NT, (nb * (size_t)(t + 1)) / NT};
+                if (t > 0 && job[t].b0 < job[t].b1 && pthread_create(&th[t], NULL, cap_mt_worker, &job[t]) == 0) ok[t] = 1;
+            }
+            cap_mt_worker(&job[0]);
+            for (int t = 1; t < NT; t++) { if (ok[t]) pthread_join(th[t], NULL); else if (job[t].b0 < job[t].b1) cap_mt_worker(&job[t]); }
+            for (size_t k = 0; k < nb;) {
+                if (!dirty[k]) { k++; continue; }
+                size_t k1 = k; while (k1 < nb && dirty[k1]) k1++;
+                uint64_t o = (uint64_t)k * 4096, end = MIN(r->size, (uint64_t)k1 * 4096);
+                struct { uint32_t region, pad; uint64_t off, len; } d = {g_cap_rid[i], 0, o, end - o};
+                cap_buf_put(&b, &d, sizeof d); cap_buf_put(&b, (const uint8_t *)(uintptr_t)r->lo + o, (size_t)(end - o));
+                k = k1;
+            }
+            free(dirty);
+        } else {
+            for (size_t k = 0; k < nb;) {
+                uint64_t o = (uint64_t)k * 4096; size_t len = (size_t)MIN(4096, r->size - o);
+                uint64_t h = cap_hash_block((const uint8_t *)(uintptr_t)r->lo + o, len);
+                if (h == r->hash[k]) { k++; continue; }
+                r->hash[k] = h; size_t k1 = k + 1; uint64_t end = o + len;
+                while (k1 < nb) { uint64_t o1 = (uint64_t)k1 * 4096; size_t l1 = (size_t)MIN(4096, r->size - o1); uint64_t h1 = cap_hash_block((const uint8_t *)(uintptr_t)r->lo + o1, l1);
+                    if (h1 == r->hash[k1]) break; r->hash[k1] = h1; end = o1 + l1; k1++; }
+                struct { uint32_t region, pad; uint64_t off, len; } d = {g_cap_rid[i], 0, o, end - o};
+                cap_buf_put(&b, &d, sizeof d); cap_buf_put(&b, (const uint8_t *)(uintptr_t)r->lo + o, (size_t)(end - o));
+                k = k1;
+            }
         }
     }
-    if (b.n) cap_put(&g_cap_w, CAP_PDIF, submit, b.p, b.n, 0);
+    if (b.n) cap_put(&g_cap_w, CAP_PDIF, submit, b.p, b.n, 1);
     cap_buf_free(&b);
 }
 static void cap_flush_objs(uint32_t submit) {
