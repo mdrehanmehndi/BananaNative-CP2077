@@ -3532,10 +3532,42 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         else vk.vkCmdDispatch(g_cb, (uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z);
     }
     disp_count(sh[5]->key, dp->caller, dp->ind ? 0 : (uint64_t)(dp->x > 0 ? dp->x : 0) * (uint64_t)(dp->y > 0 ? dp->y : 0) * (uint64_t)(dp->z > 0 ? dp->z : 0));
-    if (sb || vka_nan_on() || VKA_ENV("DM_VK_DISPATCH_ORDER", 0)) vka_barrier(g_cb);   // (a spill: frees the shared memory spill buffer for the next dispatch)
+    int fix_a8 = sh[5]->key == 0xa8e82d36642ad95aULL && VKA_ENV("DM_VK_FIX_MIPGEN", 1);
+    if (sb || fix_a8 || vka_nan_on() || VKA_ENV("DM_VK_DISPATCH_ORDER", 0)) vka_barrier(g_cb);   // (a spill: frees the shared memory spill buffer for the next dispatch)
     else {   // "Dispatch order": recorded before the next GPU work that is not a dispatch, unless a barrier comes first
         VkCommandBuffer was = atomic_exchange(&vka_disp_pend, g_cb);
         if (was == g_cb) g_disp_saved++;   // the one the dispatch before this one left: never recorded
+    }
+    if (fix_a8) {
+        struct { vka_img *im; uint64_t mask; } done[16]; int ndone = 0;
+        for (int pass_b = 0; pass_b < 2 && !ndone; pass_b++) {
+            uint32_t want_b = pass_b == 0 ? 5 : 3;
+            for (int i = 0; i < g_wk.n[5]; i++) {
+                const vka_res *xr = &g_wk.r[5][i];
+                if (xr->what != VKA_R_BUF || xr->binding != want_b) continue;
+                uint32_t words[64]; int nw = xr->size && xr->size < sizeof words ? (int)(xr->size / 4) : 64;
+                if (!cpu_read(xr->addr, words, (size_t)nw * 4)) continue;
+                for (int w = 0; w < nw; w++) {
+                    int tid = (int)(words[w] & 0xFFFFFu);
+                    if (!tid) continue;
+                    uint32_t l0 = 0, nl = 0;
+                    vka_img *im = vka_tex_id_img_range(tid, g_cb, &l0, &nl);
+                    if (!im || im->f.kind != 0 || im->f.bw != 1 || im->d.target == NVN_TEXTURE_TARGET_3D || im->levels <= 1) continue;
+                    if ((im->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) continue;
+                    uint32_t cnt = (!dp->ind && dp->z > 0 && (uint32_t)dp->z < nl) ? (uint32_t)dp->z : nl;
+                    int idx = 0; while (idx < ndone && done[idx].im != im) idx++;
+                    if (idx == ndone) { if (ndone == 16) continue; done[ndone].im = im; done[ndone].mask = 0; ndone++; }
+                    for (uint32_t k = 0; k < cnt && l0 + k < 64 && l0 + k < im->layers; k++) {
+                        uint32_t ly = l0 + k;
+                        if (done[idx].mask & (1ull << ly)) continue;
+                        done[idx].mask |= 1ull << ly;
+                        static int a8_log;
+                        if (a8_log++ < 8) VLOG("fix mipgen (post-a8e82d36642ad95a): serial %llu %ux%u levels %u layer %u", (unsigned long long)im->serial, im->w, im->h, im->levels, ly);
+                        vka_regen_mips(im, g_cb, ly);
+                    }
+                }
+            }
+        }
     }
     vka_rw_point(g_cb, 'd', sh[5]->key, 0, 0);
     if (vka_nan_on()) {   // DM_VK_NANSCAN: the storage images this dispatch wrote

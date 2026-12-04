@@ -3243,6 +3243,21 @@ vka_img *vka_tex_id_img(int id, VkCommandBuffer cb) {   // the image of texture 
     nvn_pool_use(1); vka_img *im = treg_dead(id, &e) ? NULL : vka_tex_get(&e.t, cb); nvn_pool_use(0);
     return im;
 }
+vka_img *vka_tex_id_img_range(int id, VkCommandBuffer cb, uint32_t *l0, uint32_t *nl) {
+    pthread_mutex_lock(&g_tmu);
+    if (id <= 0 || id >= g_ntreg || !g_treg[id].t.serial) { pthread_mutex_unlock(&g_tmu); return NULL; }
+    treg_ent e = g_treg[id];
+    pthread_mutex_unlock(&g_tmu);
+    nvn_pool_use(1); vka_img *im = treg_dead(id, &e) ? NULL : vka_tex_get(&e.t, cb); nvn_pool_use(0);
+    if (!im) return NULL;
+    uint32_t a0 = e.has_v && e.v.set_layers ? e.v.min_layer : 0;
+    if (a0 >= im->layers) a0 = 0;
+    uint32_t na = e.has_v && e.v.set_layers && e.v.nlayers ? e.v.nlayers : im->layers - a0;
+    if (a0 + na > im->layers) na = im->layers - a0;
+    if (l0) *l0 = a0;
+    if (nl) *nl = na;
+    return im;
+}
 // DM_VK_NANSCAN_DUMP: level 0 of texture ID id as its storage holds it now (deswizzled), written to DM_TEMP as nan-now-<serial>.blk
 void vka_tex_id_dump(int id) {
     pthread_mutex_lock(&g_tmu);

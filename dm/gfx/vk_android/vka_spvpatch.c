@@ -1963,26 +1963,25 @@ fail:
 #undef FAIL
 }
 
-uint32_t *vka_spv_nan_guard(const uint32_t *w, size_t nw, size_t *out_nw, int *sites) {
+static uint32_t *nan_guard_impl(const uint32_t *w, size_t nw, int allow_f, int allow_c, uint32_t loc_mask, int c_inf, int c_max, size_t *out_nw, int *sites) {
     if (sites) *sites = 0;
     if (nw < 5 || w[0] != 0x07230203) return NULL;
-    const char *st_e = getenv("DM_VK_NAN_STAGE"), *ci_e = getenv("DM_VK_NAN_CINF"), *cm_e = getenv("DM_VK_NAN_CMAX"); int allow_f = !st_e || st_e[0] != 'c', allow_c = !st_e || st_e[0] != 'f', c_inf = !ci_e || ci_e[0] != '0', c_max = !cm_e || cm_e[0] != '0';
     uint32_t B = w[3], nb = B, tb = 0, tf32 = 0, chi = 0, clo = 0, mkb[5] = {0};
-    uint8_t *isf = calloc(B,1), *bi = calloc(B,1), *optr = calloc(B,1), *isi = calloc(B,1), *icv = calloc(B,1), *ocomp = calloc(B,1);
-    uint32_t *vc = calloc(B,4), *vl = calloc(B,4), *pt = calloc(B,4), *bv = calloc(5,4), *rt = calloc(B,4), *vt = calloc(B,4), *obase = calloc(B,4), *zt = NULL, *hi = NULL, *lo = NULL;
+    uint8_t *isf = calloc(B,1), *bi = calloc(B,1), *has_loc = calloc(B,1), *optr = calloc(B,1), *isi = calloc(B,1), *icv = calloc(B,1), *ocomp = calloc(B,1);
+    uint32_t *vc = calloc(B,4), *vl = calloc(B,4), *loc = calloc(B,4), *pt = calloc(B,4), *bv = calloc(5,4), *rt = calloc(B,4), *vt = calloc(B,4), *obase = calloc(B,4), *zt = NULL, *hi = NULL, *lo = NULL;
     vec_t o = {0}; size_t ffn = nw; int isf_s = 0, isc_s = 0, ns = 0;
-    if (!isf||!bi||!optr||!isi||!icv||!ocomp||!vc||!vl||!pt||!bv||!rt||!vt||!obase) goto fail;
+    if (!isf||!bi||!has_loc||!optr||!isi||!icv||!ocomp||!vc||!vl||!loc||!pt||!bv||!rt||!vt||!obase) goto fail;
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i]&0xffff, ln = w[i]>>16; if (!ln || i+ln > nw) break;
         if (op==15 && ln>=3) { if (w[i+1]==4 && allow_f) isf_s=1; else if (w[i+1]==5 && allow_c) isc_s=1; }
-        else if (op==71 && ln>=4 && w[i+2]==11 && w[i+1]<B) bi[w[i+1]]=1;
+        else if (op==71 && ln>=4 && w[i+1]<B) { if (w[i+2]==11) bi[w[i+1]]=1; else if (w[i+2]==DecLocation) { has_loc[w[i+1]]=1; loc[w[i+1]]=w[i+3]; } }
         else if (op==20 && ln>=2 && !tb) tb=w[i+1];
         else if (op==21 && ln>=4 && w[i+1]<B && w[i+2]==32) isi[w[i+1]]=1;
         else if (op==43 && ln==4 && w[i+1]<B && isi[w[i+1]] && w[i+2]<B && w[i+3]<=3) icv[w[i+2]]=(uint8_t)(w[i+3]+1);
         else if (op==22 && ln>=3 && w[i+1]<B) { isf[w[i+1]]=1; if (w[i+2]==32 && !tf32) tf32=w[i+1]; }
         else if (op==23 && ln>=4 && w[i+1]<B) { vc[w[i+1]]=w[i+2]; vl[w[i+1]]=w[i+3]; if (w[i+2]==tb && w[i+3]>=2 && w[i+3]<=4 && !bv[w[i+3]]) bv[w[i+3]]=w[i+1]; }
         else if (op==32 && ln>=4 && w[i+1]<B && w[i+2]==3) pt[w[i+1]]=w[i+3];
-        else if ((op==59 && ln>=4 && w[i+2]<B && w[i+3]==3 && !bi[w[i+2]]) || ((op==65||op==66) && ln>=4 && w[i+2]<B && w[i+3]<B && optr[w[i+3]])) {
+        else if ((op==59 && ln>=4 && w[i+2]<B && w[i+3]==3 && !bi[w[i+2]] && (!loc_mask || (has_loc[w[i+2]] && loc[w[i+2]]<32 && ((loc_mask>>loc[w[i+2]])&1u)))) || ((op==65||op==66) && ln>=4 && w[i+2]<B && w[i+3]<B && optr[w[i+3]])) {
             uint32_t pty=w[i+1], vty=pty<B?pt[pty]:0, cty=vty<B&&vc[vty]?vc[vty]:vty;
             if (cty && cty<B && isf[cty]) { optr[w[i+2]]=1; rt[w[i+2]]=pty; obase[w[i+2]] = (op==59) ? w[i+2] : (obase[w[i+3]] ? obase[w[i+3]] : w[i+3]); if ((op==65||op==66) && ln==5 && w[i+4]<B && icv[w[i+4]]) ocomp[w[i+2]]=icv[w[i+4]]; }
         } else if (isf_s && op==62 && ln>=3 && w[i+1]<B && optr[w[i+1]]) ns++;
@@ -1998,9 +1997,10 @@ uint32_t *vka_spv_nan_guard(const uint32_t *w, size_t nw, size_t *out_nw, int *s
     uint32_t mkb0 = tb ? 0 : nb++; if (!tb) tb = mkb0;
     if (!(zt = calloc(B,4)) || !(hi = calloc(B,4)) || !(lo = calloc(B,4))) goto fail;
     for (size_t i = ffn; i < nw;) {
-        uint32_t op = w[i]&0xffff, ln = w[i]>>16, vty = 0; if (!ln || i+ln > nw) break;
-        if (isf_s && op==62 && ln>=3 && w[i+1]<B && optr[w[i+1]]) vty = pt[rt[w[i+1]]];
-        else if (isc_s && op==99 && ln>=4 && w[i+3]<B && vt[w[i+3]]) { vty = vt[w[i+3]]; if (c_max && tf32 && (vty==tf32 || vc[vty]==tf32)) { if (!chi) { chi=nb++; clo=nb++; } if (vty==tf32) { hi[vty]=chi; lo[vty]=clo; } else if (!hi[vty]) { hi[vty]=nb++; lo[vty]=nb++; } } }
+        uint32_t op = w[i]&0xffff, ln = w[i]>>16, vty = 0; int want_max = 0; if (!ln || i+ln > nw) break;
+        if (isf_s && op==62 && ln>=3 && w[i+1]<B && optr[w[i+1]]) { vty = pt[rt[w[i+1]]]; want_max = c_max >= 2; }
+        else if (isc_s && op==99 && ln>=4 && w[i+3]<B && vt[w[i+3]]) { vty = vt[w[i+3]]; want_max = c_max >= 1; }
+        if (want_max && vty && vty<B && tf32 && (vty==tf32 || vc[vty]==tf32)) { if (!chi) { chi=nb++; clo=nb++; } if (vty==tf32) { hi[vty]=chi; lo[vty]=clo; } else if (!hi[vty]) { hi[vty]=nb++; lo[vty]=nb++; } }
         if (vty && vty<B) { uint32_t n=vl[vty]?vl[vty]:1; if (n>=2&&n<=4&&!bv[n]) mkb[n]=bv[n]=nb++; if (!zt[vty]) zt[vty]=nb++; }
         i += ln;
     }
@@ -2020,17 +2020,24 @@ uint32_t *vka_spv_nan_guard(const uint32_t *w, size_t nw, size_t *out_nw, int *s
         if (mf || mc) {
             uint32_t vty = mf ? pt[rt[in[1]]] : vt[in[3]], vid = mf ? in[2] : in[3];
             uint32_t n = vty<B && vl[vty] ? vl[vty] : 1, bty = (n>=2&&n<=4) ? bv[n] : tb, nid = nb++, cid = nb++;
-            if (mc && c_max && hi[vty]) {
-                uint32_t bhi = nb++, blo = nb++, v1 = nb++, v2 = nb++;
+            if (((mc && c_max) || (mf && c_max >= 2)) && hi[vty]) {
+                uint32_t bhi = nb++, blo = nb++, v1 = nb++, v2 = nb++, bid = nid;
+                if (c_inf) {
+                    uint32_t iid = nb++; bid = nb++;
+                    uint32_t gi[] = {4u<<16|156, bty, nid, vid, 4u<<16|157, bty, iid, vid, 5u<<16|166, bty, bid, nid, iid};
+                    if (!put_n(&o, gi, 13)) goto fail;
+                } else {
+                    uint32_t gn[] = {4u<<16|156, bty, nid, vid};
+                    if (!put_n(&o, gn, 4)) goto fail;
+                }
                 uint32_t gx[] = {
-                    4u<<16|156, bty, nid, vid,
                     5u<<16|186, bty, bhi, vid, hi[vty],
                     5u<<16|184, bty, blo, vid, lo[vty],
                     6u<<16|169, vty, v1, bhi, hi[vty], vid,
                     6u<<16|169, vty, v2, blo, lo[vty], v1,
-                    6u<<16|169, vty, cid, nid, zt[vty], v2
+                    6u<<16|169, vty, cid, bid, zt[vty], v2
                 };
-                if (!put_n(&o, gx, 32)) goto fail;
+                if (!put_n(&o, gx, 28)) goto fail;
             } else if (mf || c_inf) {
                 uint32_t iid = nb++, bid = nb++;
                 uint32_t g1[] = {
@@ -2064,9 +2071,17 @@ uint32_t *vka_spv_nan_guard(const uint32_t *w, size_t nw, size_t *out_nw, int *s
         i += ln;
     }
     o.w[3] = nb; *out_nw = o.n; if (sites) *sites = ns;
-    free(isf); free(bi); free(optr); free(vc); free(vl); free(pt); free(bv); free(rt); free(vt); free(zt); free(hi); free(lo); free(isi); free(icv); free(ocomp); free(obase);
+    free(isf); free(bi); free(has_loc); free(optr); free(vc); free(vl); free(loc); free(pt); free(bv); free(rt); free(vt); free(zt); free(hi); free(lo); free(isi); free(icv); free(ocomp); free(obase);
     return o.w;
 fail:
-    free(o.w); free(isf); free(bi); free(optr); free(vc); free(vl); free(pt); free(bv); free(rt); free(vt); free(zt); free(hi); free(lo); free(isi); free(icv); free(ocomp); free(obase);
+    free(o.w); free(isf); free(bi); free(has_loc); free(optr); free(vc); free(vl); free(loc); free(pt); free(bv); free(rt); free(vt); free(zt); free(hi); free(lo); free(isi); free(icv); free(ocomp); free(obase);
     return NULL;
+}
+uint32_t *vka_spv_nan_guard(const uint32_t *w, size_t nw, size_t *out_nw, int *sites) {
+    const char *st_e = getenv("DM_VK_NAN_STAGE"), *ci_e = getenv("DM_VK_NAN_CINF"), *cm_e = getenv("DM_VK_NAN_CMAX");
+    int allow_f = !st_e || st_e[0] != 'c', allow_c = !st_e || st_e[0] != 'f', c_inf = !ci_e || ci_e[0] != '0', c_max = !cm_e || cm_e[0] != '0';
+    return nan_guard_impl(w, nw, allow_f, allow_c, 0, c_inf, c_max, out_nw, sites);
+}
+uint32_t *vka_spv_nan_guard_scoped(const uint32_t *w, size_t nw, uint32_t loc_mask, int c_inf, int c_max, size_t *out_nw, int *sites) {
+    return nan_guard_impl(w, nw, loc_mask != 0, loc_mask == 0, loc_mask, c_inf, c_max, out_nw, sites);
 }

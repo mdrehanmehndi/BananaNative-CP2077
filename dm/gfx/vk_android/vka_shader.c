@@ -101,6 +101,11 @@ static int one_lane_pick_base(const vka_shader *s) { return (s->e->flags & DMSH_
 static int cs_variant(const vka_shader *s) {
     if (g_shuffle_lds < 0) shuffle_plan();
     if (s->e->stage != DMSH_VK_STAGE_CS || !g_shuffle_lds || !vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_SHUFFLE_LDS)) return DMSH_VK_MOD_BASE;
+    if (s->key == 0xa8e82d36642ad95aULL) {
+        static _Atomic int a8_log;
+        if (!atomic_exchange(&a8_log, 1)) VLOG("shader %016llx: using base module (avoids divergent subgroup barrier in SHUFFLE_LDS on smaller mips)", (unsigned long long)s->key);
+        return DMSH_VK_MOD_BASE;
+    }
     if (!one_lane_pick_base(s)) return DMSH_VK_MOD_SHUFFLE_LDS;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t seen[32]; static int nseen; int fresh = 1;
     pthread_mutex_lock(&mu);
@@ -448,6 +453,22 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
                 VLOG("pool integer retype: %llu modules retyped (%llu sites; last %016llx, %d sites)", (unsigned long long)nm, (unsigned long long)atomic_load(&nsites), (unsigned long long)e->key, ns);
         } else if (e2[0]) {
             static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx: pool integer retype failed (%s)", (unsigned long long)e->key, e2);
+        }
+    }
+    if (w && e && e->key == 0x432d3dd7aa4da1d7ULL && e->stage == DMSH_VK_STAGE_FS && VKA_ENV("DM_VK_FIX_MV_NAN", 1)) {
+        size_t on = 0; int ns = 0;
+        uint32_t *o = vka_spv_nan_guard_scoped(w, *nb / 4, 1u << 3, 1, 2, &on, &ns);
+        if (o) {
+            free(w); w = o; *nb = on * 4;
+            static _Atomic int n_mv; if (!atomic_exchange(&n_mv, 1)) VLOG("shader 432d3dd7aa4da1d7: scoped NaN/Inf/FP16 guard applied to motion-vector output location 3 (%d store sites; DM_VK_FIX_MV_NAN=0 off)", ns);
+        }
+    }
+    if (w && e && e->key == 0x20524ad71bf01f45ULL && e->stage == DMSH_VK_STAGE_CS && VKA_ENV("DM_VK_FIX_CS_NAN", 1)) {
+        size_t on = 0; int ns = 0;
+        uint32_t *o = vka_spv_nan_guard_scoped(w, *nb / 4, 0, 1, 1, &on, &ns);
+        if (o) {
+            free(w); w = o; *nb = on * 4;
+            static _Atomic int n_cs; if (!atomic_exchange(&n_cs, 1)) VLOG("shader 20524ad71bf01f45: scoped NaN/Inf/FP16 guard applied to float OpImageWrite (%d sites; DM_VK_FIX_CS_NAN=0 off)", ns);
         }
     }
     return w;

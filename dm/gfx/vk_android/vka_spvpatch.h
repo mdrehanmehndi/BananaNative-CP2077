@@ -57,3 +57,5 @@ uint32_t *vka_spv_pool_int_retype(const uint32_t *w, size_t nw, uint32_t set, ui
 // Avoids Turnip/ir3's 32-iteration rotate loops. Returns malloc'd copy (*out_nw words), or NULL if nothing changed.
 uint32_t *vka_spv_shuffle_opt(const uint32_t *w, size_t nw, int allow_bc, size_t *out_nw, int *n_red, int *n_bc, char *err, size_t errn);
 uint32_t *vka_spv_nan_guard(const uint32_t *w, size_t nw, size_t *out_nw, int *sites);
+// Scoped NaN/Inf guard: loc_mask non-zero restricts fragment Output guards to those Locations (bit L); c_max > 0 clamps float outputs to [-65000, 65000] (1 = compute, 2 = fragment + compute) after mapping NaN/Inf to 0.
+uint32_t *vka_spv_nan_guard_scoped(const uint32_t *w, size_t nw, uint32_t loc_mask, int c_inf, int c_max, size_t *out_nw, int *sites);
