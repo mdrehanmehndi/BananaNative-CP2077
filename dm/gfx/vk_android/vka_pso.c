@@ -379,9 +379,12 @@ static void fout_masks(const vka_shader *fs, const vka_gkey *k, uint32_t *um, ui
 }
 static uint32_t ffloat_mask(const vka_gkey *k) {
     if (!VKA_ENV("DM_VK_NAN_GUARD_FLOAT", 1) || VKA_ENV("DM_VK_NAN_GUARD", 0)) return 0;
-    uint32_t m = 0;
-    for (uint32_t i = 0; i < k->ncolor && i < 8; i++) if (vka_vkfmt_is_float((VkFormat)k->cfmt[i])) m |= 1u << i;
-    return m;
+    uint32_t m = 0, fp16 = 0;
+    for (uint32_t i = 0; i < k->ncolor && i < 8; i++) {
+        VkFormat f = (VkFormat)k->cfmt[i];
+        if (vka_vkfmt_is_float(f)) { m |= 1u << i; if (vka_vkfmt_is_fp16(f)) fp16 = 0x100u; }
+    }
+    return m ? (m | fp16) : 0;
 }
 // 0 = a stage's module is missing (logged by vka_shader_module)
 static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k) {

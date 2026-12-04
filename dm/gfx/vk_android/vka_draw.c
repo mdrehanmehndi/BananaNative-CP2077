@@ -794,6 +794,7 @@ int vka_rp_game_barrier(uint32_t bits) {
     if (!R.on) return 0;
     g_bar_in++;
     if (R.swrite || !VKA_ENV("DM_VK_BAR_KEEP", 1)) return 0;
+    inst_close();
     R.bar_pending = 1; g_bar_kept++;
     if (R.df) g_zs.nbk++;
     if (g_zlog_pass && zlog_room()) VLOG("zlog game barrier %#x kept inside pass %llu", bits, (unsigned long long)vka_n_rp);
@@ -1730,7 +1731,10 @@ static int bar_hazard(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
         if (!sh[st] || (st == 1 && d->rast_discard)) continue;
         if (g_wk.pool[st] || g_wk.n[st] < 0) return 1;
         const vka_res *r = g_wk.r[st];
-        for (int i = 0; i < g_wk.n[st]; i++) if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_TBUF) && r[i].tid && vka_tex_id_in_pass_rec(r[i].tid, r[i].dim)) return 1;
+        for (int i = 0; i < g_wk.n[st]; i++) {
+            if (r[i].what == VKA_R_GMEM_MAP) return 1;
+            if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_TBUF) && r[i].tid && vka_tex_id_in_pass_rec(r[i].tid, r[i].dim)) return 1;
+        }
     }
     return 0;
 }
@@ -2005,6 +2009,7 @@ void inst_reset_on_ub(void) { inst_reset(); }
 // A draw that joins the open run without its walk: nothing but the run's two uniform slots was bound since the run's last draw, nothing was recorded, the same
 // draw record, targets and scissor; the slots moved by one amount inside the windows. Every other draw takes the full path (which may still join)
 static int inst_fast(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const p_draw_idx *di) {
+    if (R.on && R.bar_pending) return 0;
     if (d->bind_gen != RUN.gen) return 0;
     if (RUN.n >= INST_CAP) return 0;
     if (vka_enc_total() != RUN.mark) return 0;
@@ -2630,6 +2635,51 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         int dw_ = !d->rast_discard && ((hd_ && d->ds.dt && d->ds.dw) || (hs_ && d->ds.st && (d->st_wmask[0] || d->st_wmask[1])));
         if ((ds && R.rt_cont) || (dw_ && R.dread)) vka_rp_end();
         else if (ds) R.dread = 1;
+    }
+    if (sh[1] && sh[1]->key == 0x53c8ba46ed9e6078ULL && !d->rast_discard && vka_fog_probe_on()) {
+        uint32_t rtw = 0, rth = 0;
+        if (has_rt && rt->n > 0 && rt->color[0]) { rtw = rt->color[0]->d.width; rth = rt->color[0]->d.height; }
+        else if (R.on) { rtw = R.full_w; rth = R.full_h; }
+        if (rtw == 768 && rth == 432) {
+            uint64_t fr = vka_frame();
+            static int fp_started, fp_done_frames;
+            static uint64_t fp_frame0, fp_last_fr;
+            if (!fp_started) { fp_started = 1; fp_frame0 = fr; VLOG("FOG_PROBE: gameplay started at frame %llu (53c8ba46ed9e6078 at 768x432), probing 8 frames from frame %llu", (unsigned long long)fr, (unsigned long long)(fr + 20)); }
+            if (fr >= fp_frame0 + 20 && fp_done_frames < 8 && fr != fp_last_fr) {
+                fp_last_fr = fr; fp_done_frames++;
+                vka_img *ims[64]; int bs[64], ts[64], m = 0;
+                for (int i = 0; i < g_wk.n[1] && m < 64; i++) {
+                    const vka_res *xr = &g_wk.r[1][i];
+                    if (xr->what == VKA_R_TEX && xr->tid) {
+                        int dup = 0; for (int j = 0; j < m; j++) if (ts[j] == xr->tid) { dup = 1; break; }
+                        if (!dup) {
+                            vka_img *im = vka_tex_id_img(xr->tid, g_cb);
+                            if (im && im->f.kind == 0 && im->samples == 1 && (im->usage & VK_IMAGE_USAGE_SAMPLED_BIT)
+                                && (im->d.target == NVN_TEXTURE_TARGET_3D || (im->d.format == 0x3f && im->levels == 7 && im->w == 128 && im->h == 128))) {
+                                ims[m] = im; bs[m] = (int)xr->binding; ts[m++] = xr->tid;
+                            }
+                        }
+                        continue;
+                    }
+                    if (xr->what != VKA_R_BUF || (xr->binding != 259 && xr->binding != 260 && xr->binding != 261)) continue;
+                    uint32_t words[64]; int nw = xr->size && xr->size < 256 ? (int)(xr->size / 4) : 64;
+                    if (!cpu_read(xr->addr, words, (size_t)nw * 4)) continue;
+                    for (int w = 0; w < nw && m < 64; w++) {
+                        int tid = (int)(words[w] & 0xFFFFFu);
+                        if (!tid) continue;
+                        int dup = 0; for (int j = 0; j < m; j++) if (ts[j] == tid) { dup = 1; break; }
+                        if (dup) continue;
+                        vka_img *im = vka_tex_id_img(tid, g_cb);
+                        if (!im || im->f.kind != 0 || im->samples > 1 || !(im->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) continue;
+                        if (im->d.target == NVN_TEXTURE_TARGET_3D || (im->d.format == 0x3f && im->levels == 7 && im->w == 128 && im->h == 128)) {
+                            ims[m] = im; bs[m] = (int)xr->binding; ts[m++] = tid;
+                        }
+                    }
+                }
+                if (m) { vka_rp_end(); vka_fog_probe_run(g_cb, ims, bs, ts, m); }
+                else VLOG("FOG_PROBE: frame %llu: 0 3D fog or 128x128 sky probe inputs found on 53c8ba46ed9e6078", (unsigned long long)fr);
+            }
+        }
     }
     if (sh[1] && sh[1]->key == 0x53c8ba46ed9e6078ULL && !d->rast_discard && vka_nan_trap_on()) {
         uint64_t fr = vka_frame(), tf = vka_nan_trap_from(), pfrom = tf ? tf : 1500;
@@ -3540,49 +3590,46 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     }
     if (fix_a8) {
         struct { vka_img *im; uint64_t mask; } done[16]; int ndone = 0;
-        for (int pass_b = 0; pass_b < 2; pass_b++) {
-            uint32_t want_b = pass_b == 0 ? 5 : 3;
-            for (int i = 0; i < g_wk.n[5]; i++) {
-                const vka_res *xr = &g_wk.r[5][i];
-                if (xr->what == VKA_R_IMG && xr->tid && pass_b == 0) {
-                    uint32_t l0 = 0, nl = 0; vka_img *im = vka_tex_id_img_range(xr->tid, g_cb, &l0, &nl);
-                    if (!im || !vka_vkfmt_is_float(im->f.vk) || im->f.bw != 1 || im->d.target == NVN_TEXTURE_TARGET_3D || im->levels <= 1) continue;
-                    if ((im->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) continue;
-                    uint32_t cnt = (!dp->ind && dp->z > 0 && (uint32_t)dp->z < nl) ? (uint32_t)dp->z : nl;
-                    int idx = 0; while (idx < ndone && done[idx].im != im) idx++;
-                    if (idx == ndone) { if (ndone == 16) continue; done[ndone].im = im; done[ndone].mask = 0; ndone++; }
-                    for (uint32_t k = 0; k < cnt && l0 + k < 64 && l0 + k < im->layers; k++) {
-                        uint32_t ly = l0 + k; if (done[idx].mask & (1ull << ly)) continue; done[idx].mask |= 1ull << ly;
-                        vka_regen_mips(im, g_cb, ly);
-                    }
-                    continue;
+        for (int i = 0; i < g_wk.n[5]; i++) {
+            const vka_res *xr = &g_wk.r[5][i];
+            if (xr->what == VKA_R_IMG && xr->tid && xr->binding == 5) {
+                uint32_t l0 = 0, nl = 0; vka_img *im = vka_tex_id_img_range(xr->tid, g_cb, &l0, &nl);
+                if (!im || im->d.format != 0x3f || im->levels != 7 || im->w != 128 || im->h != 128 || im->d.target == NVN_TEXTURE_TARGET_3D) continue;
+                if ((im->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) continue;
+                uint32_t cnt = (!dp->ind && dp->z > 0 && (uint32_t)dp->z < nl) ? (uint32_t)dp->z : nl;
+                int idx = 0; while (idx < ndone && done[idx].im != im) idx++;
+                if (idx == ndone) { if (ndone == 16) continue; done[ndone].im = im; done[ndone].mask = 0; ndone++; }
+                for (uint32_t k = 0; k < cnt && l0 + k < 64 && l0 + k < im->layers; k++) {
+                    uint32_t ly = l0 + k; if (done[idx].mask & (1ull << ly)) continue; done[idx].mask |= 1ull << ly;
+                    vka_regen_mips(im, g_cb, ly);
                 }
-                if (xr->what != VKA_R_BUF || xr->binding != want_b) continue;
-                uint32_t words[128]; int nw = xr->size && xr->size < sizeof words ? (int)(xr->size / 4) : 128;
-                if (!cpu_read(xr->addr, words, (size_t)nw * 4)) continue;
-                for (int w = 0; w < nw; w++) {
-                    int tid = (int)(words[w] & 0xFFFFFu);
-                    if (!tid) continue;
-                    uint32_t l0 = 0, nl = 0;
-                    vka_img *im = vka_tex_id_img_range(tid, g_cb, &l0, &nl);
-                    if (!im || !vka_vkfmt_is_float(im->f.vk) || im->f.bw != 1 || im->d.target == NVN_TEXTURE_TARGET_3D || im->levels <= 1) continue;
-                    if ((im->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) continue;
-                    uint32_t cnt = (!dp->ind && dp->z > 0 && (uint32_t)dp->z < nl) ? (uint32_t)dp->z : nl;
-                    int idx = 0; while (idx < ndone && done[idx].im != im) idx++;
-                    if (idx == ndone) { if (ndone == 16) continue; done[ndone].im = im; done[ndone].mask = 0; ndone++; }
-                    for (uint32_t k = 0; k < cnt && l0 + k < 64 && l0 + k < im->layers; k++) {
-                        uint32_t ly = l0 + k;
-                        if (done[idx].mask & (1ull << ly)) continue;
-                        done[idx].mask |= 1ull << ly;
-                        static uint64_t a8_seen[32]; static int n_a8_seen;
-                        int fresh = 1;
-                        for (int s_ = 0; s_ < n_a8_seen; s_++) if (a8_seen[s_] == im->serial) { fresh = 0; break; }
-                        if (fresh && n_a8_seen < 32) {
-                            a8_seen[n_a8_seen++] = im->serial;
-                            VLOG("fix mipgen (post-a8e82d36642ad95a): serial %llu %ux%u levels %u layer %u..+%u (bind %u)", (unsigned long long)im->serial, im->w, im->h, im->levels, ly, cnt, want_b);
-                        }
-                        vka_regen_mips(im, g_cb, ly);
+                continue;
+            }
+            if (xr->what != VKA_R_BUF || xr->binding != 5) continue;
+            uint32_t words[128]; int nw = xr->size && xr->size < sizeof words ? (int)(xr->size / 4) : 128;
+            if (!cpu_read(xr->addr, words, (size_t)nw * 4)) continue;
+            for (int w = 0; w < nw; w++) {
+                int tid = (int)(words[w] & 0xFFFFFu);
+                if (!tid) continue;
+                uint32_t l0 = 0, nl = 0;
+                vka_img *im = vka_tex_id_img_range(tid, g_cb, &l0, &nl);
+                if (!im || im->d.format != 0x3f || im->levels != 7 || im->w != 128 || im->h != 128 || im->d.target == NVN_TEXTURE_TARGET_3D) continue;
+                if ((im->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) continue;
+                uint32_t cnt = (!dp->ind && dp->z > 0 && (uint32_t)dp->z < nl) ? (uint32_t)dp->z : nl;
+                int idx = 0; while (idx < ndone && done[idx].im != im) idx++;
+                if (idx == ndone) { if (ndone == 16) continue; done[ndone].im = im; done[ndone].mask = 0; ndone++; }
+                for (uint32_t k = 0; k < cnt && l0 + k < 64 && l0 + k < im->layers; k++) {
+                    uint32_t ly = l0 + k;
+                    if (done[idx].mask & (1ull << ly)) continue;
+                    done[idx].mask |= 1ull << ly;
+                    static uint64_t a8_seen[32]; static int n_a8_seen;
+                    int fresh = 1;
+                    for (int s_ = 0; s_ < n_a8_seen; s_++) if (a8_seen[s_] == im->serial) { fresh = 0; break; }
+                    if (fresh && n_a8_seen < 32) {
+                        a8_seen[n_a8_seen++] = im->serial;
+                        VLOG("fix mipgen (post-a8e82d36642ad95a): serial %llu %ux%u levels %u layer %u..+%u (bind 5)", (unsigned long long)im->serial, im->w, im->h, im->levels, ly, cnt);
                     }
+                    vka_regen_mips(im, g_cb, ly);
                 }
             }
         }

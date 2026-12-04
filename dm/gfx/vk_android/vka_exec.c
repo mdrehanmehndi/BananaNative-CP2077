@@ -930,7 +930,7 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     g_t_cm_sub += now_ns() - tc1;
     g_hrec[fence % NHREC].sub_ns = now_ns();
     g_slot[(g_slot_i - 1) % NSLOT].fence = fence;
-    if (vka_nan_on() || vka_texstats_on()) vka_nan_commit(fence);
+    if (vka_nan_on() || vka_texstats_on() || vka_fog_probe_on()) vka_nan_commit(fence);
     vka_scratch_retire(fence);
     vka_memu_retire(fence);   // (mesh draws through compute: the submission's arena)
     if (r) {
@@ -966,7 +966,7 @@ int mtl_wait(uint64_t fence, uint64_t timeout_ns) {
     return vka_wait_done(fence, timeout_ns);
 }
 int mtl_wait_acq(uint64_t fence, uint64_t timeout_ns) { return vka_wait_done(fence, timeout_ns); }
-void mtl_finish(void) { vka_wait_done(vka_fence_last(), UINT64_MAX); }
+void mtl_finish(void) { vka_worker_drain(); vka_wait_done(vka_fence_last(), UINT64_MAX); }
 void mtl_present_flush(void);
 void vka_pso_pause(int on);
 void mtl_drain(void) { vka_pso_pause(1); vka_pso_save(1); mtl_present_flush(); mtl_finish(); if (vka_ok()) vka_queue_idle(); }

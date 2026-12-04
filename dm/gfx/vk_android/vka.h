@@ -190,6 +190,7 @@ void vka_rp_queue_forget(uint64_t serial);
 void vka_rp_prog_forget(const prog_t *p);   // a finalized program leaves every queue's bindings (replay thread)
 void vka_rp_set_queue_origin(int on);
 int vka_worker_on(void);                              // DM_VK_WORKER (default 1): submissions are replayed on the replay worker thread
+void vka_worker_drain(void);                          // waits until every queued worker job has been processed (before capture registries / finish)
 uint64_t vka_present_reserve(void);
 void vka_present_fill(uint64_t tk, const tex_t *t, double period_s, const int crop[4]);
 uint64_t vka_present_inline(const tex_t *t, double period_s, const int crop[4]);
@@ -283,6 +284,13 @@ typedef struct {
     uint8_t bpb, bw, bh;
 } vka_fmt;
 int vka_fmt_of(int nvn_format, vka_fmt *f);         // 0 = no Vulkan format (logged once per format)
+static inline int vka_vkfmt_is_fp16(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16B16_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return 1;
+    default: return 0;
+    }
+}
 static inline int vka_vkfmt_is_float(VkFormat f) {
     switch (f) {
     case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16B16_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT:
@@ -454,6 +462,8 @@ int vka_tex_id_is_buffer(int id);                   // texture ID id was registe
 int vka_float_buf_has_nan(const uint8_t *p, size_t nbytes, VkFormat vk);
 void vka_regen_mips(vka_img *im, VkCommandBuffer cb, uint32_t ly);
 int vka_tex_storage_pool_imgs(vka_img **out, int max);
+void vka_tex_reg_apply(int id, const tex_t *t, const view_t *v, int img, uint64_t pgen);
+void vka_samp_reg_apply(int id, const samp_par *p);
 // ---------- Buffer textures (vka_tbuf.c) ----------
 VkBufferView vka_tbuf_view(int id, int storage);     // a texel buffer view over buffer texture id's guest memory; VK_NULL_HANDLE = none (logged)
 int vka_tbuf_pending(int id, uint8_t dim);           // buffer texture id read as an image of shape dim needs its copy refreshed (outside a render pass: vka_tbuf_refresh)
@@ -650,6 +660,8 @@ int vka_texstats_probe(uint64_t fs);   // 1 = scan this draw's inputs (DM_VK_TEX
 int vka_texstats_room(void);   // 1 = a `tex stats:` value line may be logged (counts it)
 int vka_texstats_desc_new(uint64_t fs, int bind, int tid);   // 1 = log this input's description (first time for this value of DM_VK_TEX_STATS)
 int vka_texstats_table_new(int tid);   // 1 = scan this texture (DM_VK_TEX_STATS): not yet scanned this frame
+int vka_fog_probe_on(void);            // DM_VK_FOG_PROBE=1: 8-frame gameplay volumetric fog + sky probe diagnostics
+void vka_fog_probe_run(VkCommandBuffer cb, vka_img *const *ims, const int *binds, const int *tids, int n);
 vka_img *vka_tex_id_img(int id, VkCommandBuffer cb);
 vka_img *vka_tex_id_img_range(int id, VkCommandBuffer cb, uint32_t *l0, uint32_t *nl);
 void vka_tex_id_dump(int id);

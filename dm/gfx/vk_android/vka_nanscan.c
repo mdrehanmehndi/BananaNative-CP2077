@@ -33,7 +33,7 @@ static VkPipeline g_pipe, g_pipe3, g_fetch; static VkPipelineLayout g_lay; stati
 static uint32_t g_pass; static uint64_t g_pvs[NKEY], g_pfs[NKEY]; static uint32_t g_pn, g_pdraws, g_d0;   // g_pdraws: draws of the game's pass so far, g_d0: the segment's first
 static uint64_t g_probe, g_from_frame; static uint32_t g_big; static int g_split, g_nsplit; static uint32_t g_step = 64, g_from, g_to = UINT32_MAX; static uint64_t g_only;
 static _Atomic int g_lines; static int g_maxl = 200;
-static int g_nanscan, g_trap, g_trap_baseline; static _Atomic int g_trap_disarmed;
+static int g_nanscan, g_trap, g_trap_baseline, g_fog_probe = -1; static _Atomic int g_trap_disarmed;
 static uint64_t g_trap_from;
 enum { TRAP_MAX = 25 };
 static struct { uint64_t key; uint32_t fmt, w, h, lv; } g_trap_seen[TRAP_MAX]; static int g_trap_n;
@@ -101,6 +101,14 @@ int vka_nan_trap_on(void) {
 uint64_t vka_nan_trap_from(void) {
     vka_nan_on();
     return g_trap_from;
+}
+int vka_fog_probe_on(void) {
+    if (g_fog_probe < 0) {
+        const char *e = getenv("DM_VK_FOG_PROBE");
+        g_fog_probe = e && atoi(e) > 0 && V.push_desc ? 1 : 0;
+        if (g_fog_probe) VLOG("DM_VK_FOG_PROBE=1: 8-frame gameplay volumetric fog & sky probe diagnostics enabled");
+    }
+    return g_fog_probe;
 }
 void vka_nan_clear(uint64_t serial, uint32_t lv, uint32_t l0, uint32_t nl) {
     if (!vka_nan_trap_on() || !serial || !nl) return;
@@ -283,6 +291,25 @@ void vka_nan_inputs(VkCommandBuffer cb, vka_img *const *ims, const int *binds, c
     if (stats || g_trap) return;
     static _Atomic int k; if (atomic_fetch_add(&k, 1) < 2) VLOG("NaN scan: frame %llu: %d inputs of fragment shader %016llx scanned before its first draw (only those with NaN / infinite texels are logged)", (unsigned long long)vka_frame(), n, (unsigned long long)g_probe);
 }
+void vka_fog_probe_run(VkCommandBuffer cb, vka_img *const *ims, const int *binds, const int *tids, int n) {
+    batch_t *b = &g_b[g_bi % NBATCH];
+    if (!ready()) return;
+    int any = 0;
+    for (int i = 0; i < n && b->n < MAXR; i++) {
+        vka_img *im = ims[i];
+        if (!im || im->f.kind != 0 || im->samples > 1 || !(im->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) continue;
+        if (im->d.target == NVN_TEXTURE_TARGET_3D) {
+            uint32_t nlv = im->levels > 1 ? 2 : 1;
+            for (uint32_t lv = 0; lv < nlv && b->n < MAXR; lv++)
+                any |= scan_one(cb, b, im, lv, 0, g_pass, binds[i], tids[i], 0xF06ULL);
+        } else {
+            uint32_t nl = im->layers < 6 ? im->layers : 6;
+            for (uint32_t l = 0; l < nl && b->n < MAXR; l++)
+                any |= scan_one(cb, b, im, 0, l, g_pass, binds[i], tids[i], 0xF06ULL);
+        }
+    }
+    if (any) vka_barrier(cb);
+}
 // After a pass ends (its writes made visible by the caller's barrier): one dispatch per float colour attachment
 void vka_nan_pass(VkCommandBuffer cb, vka_img *const *ims, const uint32_t *lvs, const uint32_t *l0s, int n) {
     batch_t *b = &g_b[g_bi % NBATCH];
@@ -342,6 +369,18 @@ static void report(void *arg) {
                 uint32_t *pp = trap_prev_slot(c->serial, c->lv, c->layer + ly, 0);
                 if (pp) *pp = 0;
             }
+            continue;
+        }
+        if (c->stats == 0xF06ULL) {   // DM_VK_FOG_PROBE=1: 3D volumetric fog + sky probe inputs
+            uint64_t nt = (uint64_t)c->w * c->h * (c->dz ? c->dz : 1); float mx[4]; memcpy(mx, r->mx, sizeof mx);
+            double px = nt ? 100.0 * r->nz[0] / (double)nt : 0.0, py = nt ? 100.0 * r->nz[1] / (double)nt : 0.0;
+            double pz = nt ? 100.0 * r->nz[2] / (double)nt : 0.0, pw = nt ? 100.0 * r->nz[3] / (double)nt : 0.0;
+            double nz_max = px > py ? px : py; if (pz > nz_max) nz_max = pz; if (pw > nz_max) nz_max = pw;
+            float mall = mx[0] > mx[1] ? mx[0] : mx[1]; if (mx[2] > mall) mall = mx[2]; if (mx[3] > mall) mall = mx[3];
+            VLOG("FOG_PROBE: frame %llu bind %d tid %d serial %llu (%ux%ux%u fmt %#x lv %u ly %u): nonzero %.1f%% (x %.1f%% y %.1f%% z %.1f%% w %.1f%%) max %g (%g %g %g %g) nan %u inf %u",
+                 (unsigned long long)c->frame, c->bind, c->tid, (unsigned long long)c->serial,
+                 c->w, c->h, c->dz ? c->dz : 1, c->fmt, c->lv, c->layer,
+                 nz_max, px, py, pz, pw, mall, mx[0], mx[1], mx[2], mx[3], r->nan, r->inf);
             continue;
         }
         if (c->stats) {   // DM_VK_TEX_STATS: every texture and layer, NaN or not

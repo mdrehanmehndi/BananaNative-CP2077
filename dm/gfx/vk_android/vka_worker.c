@@ -35,19 +35,21 @@ void vka_worker_waits(uint64_t *room_ns, uint64_t *sub_ns) { if (room_ns) *room_
 uint64_t vka_worker_sub_cpu(void) { return atomic_load(&g_sub_cpu_all); }   // a recording time far above it: the replay thread was blocked in the submission, not busy
 static uint64_t thread_cpu_ns(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 
-enum { J_SUB = 1, J_PRESENT, J_FORGET, J_WAIT, J_PROG_FORGET };
+enum { J_SUB = 1, J_PRESENT, J_FORGET, J_WAIT, J_PROG_FORGET, J_REG_TEX, J_REG_SAMP };
 typedef struct {
     int kind;
     uint64_t serial, fence, frame; int origin_ll;   // J_SUB: the queue, its window origin, the fence reserved for it, the game's frame when it submitted; J_WAIT: the queue, the fence it waits for
     const uint8_t **h; int nh;                   // J_SUB: the command handles, in order
     qs_wsnap *ws; int nws;                       // J_SUB: what the syncs of its WAIT_SYNC records held when it was submitted
     int w0done, w0kind; volatile uint32_t *w0word; uint32_t w0mode, w0value; uint64_t w0fence;   // J_SUB: its first wait, when no event signal comes before it (qs_sub.w0kind)
-    uint64_t ticket; tex_t t; double period; int has_crop, crop[4];   // J_PRESENT
+    uint64_t ticket; tex_t t; double period; int has_crop, crop[4];   // J_PRESENT, J_REG_TEX (t)
+    int reg_id, reg_img, reg_has_v; uint64_t reg_pgen; view_t reg_v; samp_par reg_sp;   // J_REG_TEX, J_REG_SAMP
 } job_t;
-enum { NJOB = 256 };
+enum { NJOB = 2048 };
 static job_t g_q[NJOB]; static uint64_t g_qin, g_qout, g_pres_in, g_pres_out;   // jobs queued / done; presents queued / done
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
-static int g_on = -1, g_frames = 1, g_up;
+static int g_on = -1, g_frames = 1; static _Atomic int g_up;
+static pthread_mutex_t g_up_mu = PTHREAD_MUTEX_INITIALIZER;
 // The submission being gathered on the game's thread (the host submits under its own lock: one at a time)
 static job_t g_cur; static int g_cur_cap, g_in_sub; static uint64_t g_pend_serial; static int g_pend_origin;
 
@@ -339,6 +341,10 @@ static void *worker_main(void *arg) {
         } else if (j.kind == J_PROG_FORGET) {   // the program's address (job_t.serial); a park still open is released first, as for a queue finalized
             if (qon) { qs_force_all(&g_qs, QS_WHY_PROG); qs_publish(); }
             vka_rp_prog_forget((const prog_t *)(uintptr_t)j.serial);
+        } else if (j.kind == J_REG_TEX) {
+            vka_tex_reg_apply(j.reg_id, &j.t, j.reg_has_v ? &j.reg_v : NULL, j.reg_img, j.reg_pgen);
+        } else if (j.kind == J_REG_SAMP) {
+            vka_samp_reg_apply(j.reg_id, &j.reg_sp);
         }
         uint64_t t2 = wns(); g_busy_ns += t2 - t1; if (j.kind == J_SUB) { g_sub_ns += t2 - t1; atomic_fetch_add_explicit(&g_sub_all, t2 - t1, memory_order_relaxed); atomic_fetch_add_explicit(&g_sub_cpu_all, thread_cpu_ns() - c1, memory_order_relaxed); }
         if (j.kind == J_PRESENT && j.ticket % 300 == 0) {
@@ -355,12 +361,33 @@ static void *worker_main(void *arg) {
 }
 static int up(void) {
     if (!vka_worker_on()) return 0;
-    if (g_up) return g_up > 0;
-    pthread_t th;
-    if (vka_compiler_thread(&th, worker_main, NULL)) { VRED("cannot start the replay worker: submissions are replayed inline"); g_up = -1; g_on = 0; return 0; }
-    pthread_detach(th); g_up = 1;
-    VLOG("replay worker: submissions and presents are replayed on their own thread, at most %d frame%s behind the game (DM_VK_WORKER=0: inline)", g_frames, g_frames == 1 ? "" : "s");
-    return 1;
+    int u = atomic_load_explicit(&g_up, memory_order_acquire);
+    if (u) return u > 0;
+    pthread_mutex_lock(&g_up_mu);
+    u = atomic_load_explicit(&g_up, memory_order_relaxed);
+    if (!u) {
+        pthread_t th;
+        if (vka_compiler_thread(&th, worker_main, NULL)) {
+            VRED("cannot start the replay worker: submissions are replayed inline");
+            atomic_store_explicit(&g_up, -1, memory_order_release);
+            g_on = 0; u = -1;
+        } else {
+            pthread_detach(th);
+            atomic_store_explicit(&g_up, 1, memory_order_release);
+            VLOG("replay worker: submissions and presents are replayed on their own thread, at most %d frame%s behind the game (DM_VK_WORKER=0: inline)", g_frames, g_frames == 1 ? "" : "s");
+            u = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_up_mu);
+    return u > 0;
+}
+void vka_worker_drain(void) {
+    if (atomic_load_explicit(&g_up, memory_order_acquire) <= 0 || t_worker) return;
+    int cw = vka_worker_cpu_wait(vka_fence_last());
+    pthread_mutex_lock(&g_mu);
+    while (g_qout != g_qin) pthread_cond_wait(&g_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+    vka_worker_cpu_wait_end(cw);
 }
 static void push(const job_t *j) {
     uint64_t t0 = wns();
@@ -429,7 +456,31 @@ void mtl_queue_wait_fence(uint64_t serial, uint64_t fence) {
 }
 // nvnEventSignal wrote an event word on the CPU: a queue parked on it looks again
 // (a gate on the word opens now, from this thread)
-void mtl_event_cpu_signal(void) { if (g_up <= 0) return; vka_gate_poll(); pthread_mutex_lock(&g_mu); g_kick = 1; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu); }
+void mtl_event_cpu_signal(void) { if (atomic_load_explicit(&g_up, memory_order_acquire) <= 0) return; vka_gate_poll(); pthread_mutex_lock(&g_mu); g_kick = 1; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu); }
+uint64_t nvn_pool_live(const void *pool, const uint8_t **base, uint64_t *size);
+void mtl_reg_tex(int id, const tex_t *t, const view_t *v) {
+    if (id < 0 || id >= (1 << 20)) return;
+    uint64_t pg = nvn_pool_live(t->pool, NULL, NULL);
+    if (!t_worker && up()) {
+        job_t j = {J_REG_TEX}; j.reg_id = id; j.t = *t; j.reg_has_v = v != NULL; if (v) j.reg_v = *v; j.reg_img = 0; j.reg_pgen = pg;
+        push(&j);
+    } else vka_tex_reg_apply(id, t, v, 0, pg);
+}
+void mtl_reg_image(int id, const tex_t *t, const view_t *v) {
+    if (id < 0 || id >= (1 << 20)) return;
+    uint64_t pg = nvn_pool_live(t->pool, NULL, NULL);
+    if (!t_worker && up()) {
+        job_t j = {J_REG_TEX}; j.reg_id = id; j.t = *t; j.reg_has_v = v != NULL; if (v) j.reg_v = *v; j.reg_img = 1; j.reg_pgen = pg;
+        push(&j);
+    } else vka_tex_reg_apply(id, t, v, 1, pg);
+}
+void mtl_reg_samp(int id, const samp_par *p) {
+    if (id < 0 || id >= 4096 * 4) return;
+    if (!t_worker && up()) {
+        job_t j = {J_REG_SAMP}; j.reg_id = id; j.reg_sp = *p;
+        push(&j);
+    } else vka_samp_reg_apply(id, p);
+}
 uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     if (!up()) { uint64_t f = vka_fp_host(NULL), r = vka_present_inline(t, period_s, crop); vka_fp_back(f); return r; }
     job_t j = {J_PRESENT}; j.ticket = vka_present_reserve(); j.t = *t; j.period = period_s; j.has_crop = crop != NULL; if (crop) memcpy(j.crop, crop, sizeof j.crop);

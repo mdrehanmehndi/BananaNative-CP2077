@@ -692,7 +692,7 @@ VkShaderModule vka_shader_fs_nan_module(vka_shader *s, int variant, uint32_t fou
     if (w) prep_words(s->e, s->key, &w, &nb);
     size_t on = 0; uint32_t *o = NULL;
     if (w && (fout_u | fout_s)) { o = vka_spv_fout_retype(w, nb / 4, fout_u, fout_s, &on, err, sizeof err); free(w); w = o; nb = on * 4; o = NULL; }
-    if (w) o = vka_spv_nan_guard_scoped(w, nb / 4, nan_loc, 1, 2, &on, &ns);
+    if (w) o = vka_spv_nan_guard_scoped(w, nb / 4, nan_loc & 0xffu, 1, (nan_loc & 0x100u) ? 2 : 0, &on, &ns);
     if (o) {
         VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
         VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod);
@@ -778,8 +778,8 @@ VkShaderModule vka_shader_tex_module(vka_shader *s, const vka_texmod_key *key) {
     if (w && (k.fout_u | k.fout_s)) { o = vka_spv_fout_retype(w, nb / 4, k.fout_u, k.fout_s, &on, err, sizeof err); free(w); w = o; nb = on * 4; }
     if (w && k.frz >= 0) { o = vka_spv_spec_freeze(w, nb / 4, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)k.frz, &on); if (o) { free(w); w = o; nb = on * 4; } }
     o = w ? vka_spv_img_retype(w, nb / 4, (uint32_t)vka_shader_tex_range(s) * DMSH_VK_STAGE_BINDINGS, k.tex_u, k.tex_s, &on, err, sizeof err) : NULL;
-    if (o && k.nan_loc) {
-        size_t on2 = 0; int ns2 = 0; uint32_t *o2 = vka_spv_nan_guard_scoped(o, on, k.nan_loc, 1, 2, &on2, &ns2);
+    if (o && (k.nan_loc & 0xffu)) {
+        size_t on2 = 0; int ns2 = 0; uint32_t *o2 = vka_spv_nan_guard_scoped(o, on, k.nan_loc & 0xffu, 1, (k.nan_loc & 0x100u) ? 2 : 0, &on2, &ns2);
         if (o2) { free(o); o = o2; on = on2; }
     }
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};

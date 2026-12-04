@@ -2695,13 +2695,13 @@ static void dirty(int **list, int *n, int *cap, uint8_t **flag, int nslots, int 
     if (*n == *cap) { *cap = *cap ? *cap * 2 : 256; *list = realloc(*list, (size_t)*cap * sizeof **list); }
     (*list)[(*n)++] = id;
 }
-static void treg(int id, const tex_t *t, const view_t *v, int img) {
+void vka_tex_reg_apply(int id, const tex_t *t, const view_t *v, int img, uint64_t pgen) {
     if (id < 0 || id >= (1 << 20)) return;
     pthread_mutex_lock(&g_tmu);
     if (id >= g_ntreg) { int n = g_ntreg ? g_ntreg : 1024; while (n <= id) n *= 2; g_treg = realloc(g_treg, (size_t)n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (size_t)(n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
     treg_ent *e = &g_treg[id];
     if (g_pfb_st && e->t.serial != t->serial) g_pfb_st[id] = 0;
-    e->t = *t; e->has_v = v != NULL; if (v) e->v = *v; e->img = (uint8_t)img; e->pgen = nvn_pool_live(t->pool, NULL, NULL);
+    e->t = *t; e->has_v = v != NULL; if (v) e->v = *v; e->img = (uint8_t)img; e->pgen = pgen;
     dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, 1 << 20, id);
     if (!g_tver) g_tver = calloc(1 << 20, sizeof *g_tver);
     if (g_tver) atomic_fetch_add_explicit(&g_tver[id], 1, memory_order_release);
@@ -2726,9 +2726,7 @@ int vka_tex_storage_pool_imgs(vka_img **out, int max) {
     pthread_mutex_unlock(&g_tmu);
     return n;
 }
-void mtl_reg_tex(int id, const tex_t *t, const view_t *v) { treg(id, t, v, 0); }
-void mtl_reg_image(int id, const tex_t *t, const view_t *v) { treg(id, t, v, 1); }
-void mtl_reg_samp(int id, const samp_par *p) {
+void vka_samp_reg_apply(int id, const samp_par *p) {
     if (id < 0 || id >= 4096 * 4) return;
     pthread_mutex_lock(&g_tmu);
     if (id >= g_nsreg) { int n = g_nsreg ? g_nsreg : 256; while (n <= id) n *= 2; g_sreg = realloc(g_sreg, (size_t)n * sizeof *g_sreg); memset(g_sreg + g_nsreg, 0, (size_t)(n - g_nsreg) * sizeof *g_sreg); g_nsreg = n; }
