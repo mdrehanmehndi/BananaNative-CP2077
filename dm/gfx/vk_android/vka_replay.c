@@ -175,12 +175,19 @@ static void fill_tex(const uint8_t *d, size_t n) {
     }
     vcap_hbuf hb; if (!vcap_hbuf_make(&hb, vcap_sub_off(subs, ns) + 16)) { vcap_cb_run(cb); RFAIL("no staging buffer for texture ser=%llu", (unsigned long long)h.t.serial); }
     VkDeviceSize off = 0; const uint8_t *src = px;
+    uint64_t l0_clean = 0, need_regen = 0;
+    int check_mip = VKA_ENV("DM_VK_FIX_MIPGEN", 1) && im->f.kind == 0 && im->f.bw == 1 && im->d.target != NVN_TEXTURE_TARGET_3D && im->levels > 1 && im->layers <= 64;
     for (uint32_t i = 0; i < ns; i++) {
         cap_tsub c; memcpy(&c, cs + (size_t)i * sizeof c, sizeof c);
         if (c.bytes != subs[i].bytes || src + c.bytes > d + n) { vcap_cb_run(cb); RFAIL("texture ser=%llu: subresource %u differs from the capture's", (unsigned long long)h.t.serial, i); }
+        if (check_mip && subs[i].slice < 64) {
+            if (subs[i].level == 0 && !vka_float_buf_has_nan(src, (size_t)c.bytes, im->f.vk)) l0_clean |= 1ull << subs[i].slice;
+            else if (subs[i].level > 0 && (l0_clean & (1ull << subs[i].slice)) && !(need_regen & (1ull << subs[i].slice)) && vka_float_buf_has_nan(src, (size_t)c.bytes, im->f.vk)) need_regen |= 1ull << subs[i].slice;
+        }
         memcpy(hb.p + off, src, (size_t)c.bytes); src += c.bytes; off += (c.bytes + 15) & ~15ull;
     }
     vcap_img_copy(cb, im, subs, ns, hb.b, 1);
+    if (need_regen) for (uint32_t ly = 0; ly < im->layers && ly < 64; ly++) if (need_regen & (1ull << ly)) vka_regen_mips(im, cb, ly);
     if (!vcap_cb_run(cb)) RFAIL("texture ser=%llu: the upload did not finish", (unsigned long long)h.t.serial);
     im->track = 0; if (h.pad & 1) im->gpu_owned = 1;   // as the live image: not following its storage
     vcap_hbuf_free(&hb); free(subs);

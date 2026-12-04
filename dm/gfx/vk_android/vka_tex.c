@@ -1198,10 +1198,51 @@ static void copy_bound(vka_img *im, VkCommandBuffer cb, const vka_span *s, uint3
 // band as zero texels): the staging is about what is mapped, never a whole level (Mario Kart World 1.8.0's 6144x6144 RGBA8 array levels, 144 MiB each, have about half of
 // their pages mapped at boot, and its 8192x8192 x68 arrays' levels a few MiB in all). 3D textures go by whole levels, as before. Each run is a point where the upload
 // batch may go to the queue (vka_up_point)
+int vka_float_buf_has_nan(const uint8_t *p, size_t nbytes, VkFormat vk) {
+    if (vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+        for (size_t i = 0; i + 4 <= nbytes; i += 4) {
+            uint32_t v; memcpy(&v, p + i, 4);
+            if ((v & 0x7c0u) == 0x7c0u || (v & 0x3e0000u) == 0x3e0000u || (v & 0xf8000000u) == 0xf8000000u) return 1;
+        }
+    } else if (vk == VK_FORMAT_R16_SFLOAT || vk == VK_FORMAT_R16G16_SFLOAT || vk == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        for (size_t i = 0; i + 2 <= nbytes; i += 2) {
+            uint16_t h; memcpy(&h, p + i, 2);
+            if ((h & 0x7c00u) == 0x7c00u) return 1;
+        }
+    } else if (vk == VK_FORMAT_R32_SFLOAT || vk == VK_FORMAT_R32G32_SFLOAT || vk == VK_FORMAT_R32G32B32_SFLOAT || vk == VK_FORMAT_R32G32B32A32_SFLOAT) {
+        for (size_t i = 0; i + 4 <= nbytes; i += 4) {
+            uint32_t u; memcpy(&u, p + i, 4);
+            if ((u & 0x7f800000u) == 0x7f800000u) return 1;
+        }
+    }
+    return 0;
+}
+void vka_regen_mips(vka_img *im, VkCommandBuffer cb, uint32_t ly) {
+    if ((im->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return;
+    static int mg_u;
+    if (mg_u++ < 8) VLOG("fix mipgen (upload): serial %llu %ux%u levels %u layer %u format %#x", (unsigned long long)im->serial, im->w, im->h, im->levels, ly, im->d.format);
+    for (uint32_t lv = 1; lv < im->levels; lv++) {
+        vka_barrier(cb);
+        int32_t sw = (int32_t)(im->w >> (lv - 1)); if (sw < 1) sw = 1;
+        int32_t sh = (int32_t)(im->h >> (lv - 1)); if (sh < 1) sh = 1;
+        int32_t dw = (int32_t)(im->w >> lv); if (dw < 1) dw = 1;
+        int32_t dh = (int32_t)(im->h >> lv); if (dh < 1) dh = 1;
+        VkImageBlit bl = {
+            .srcSubresource = {im->aspect, lv - 1, ly, 1},
+            .srcOffsets = {{0, 0, 0}, {sw, sh, 1}},
+            .dstSubresource = {im->aspect, lv, ly, 1},
+            .dstOffsets = {{0, 0, 0}, {dw, dh, 1}},
+        };
+        vk.vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
+    }
+    vka_barrier(cb);
+}
 static void upload_sparse_parts(vka_img *im, VkCommandBuffer cb, uint64_t gen, uint64_t stamp, int all, int bind_only) {
     const nvn_texdesc *d = &im->d; const vka_fmt *f = &im->f; uint64_t mem = (uint64_t)(uintptr_t)im->mem;
     uint8_t *part = NULL, *bst = NULL; uint64_t cap = 0, up = 0, mapped = 0, zeroed = 0; unsigned nsub = 0, nzero = 0; uint32_t bst_cap = 0;
     int is3d = d->target == NVN_TEXTURE_TARGET_3D;
+    int check_mip = VKA_ENV("DM_VK_FIX_MIPGEN", 1) && f->kind == 0 && f->bw == 1 && !is3d && im->levels > 1 && im->layers <= 64;
+    uint64_t l0_clean = 0, need_regen = 0;
     for (uint32_t i = 0; i < im->levels && cb; i++) {
         uint32_t lv = i + im->base, w = im->w >> i ? im->w >> i : 1, h = im->h >> i ? im->h >> i : 1;
         uint32_t bx = (w + f->bw - 1) / f->bw, by = (h + f->bh - 1) / f->bh;
@@ -1256,6 +1297,10 @@ static void upload_sparse_parts(vka_img *im, VkCommandBuffer cb, uint64_t gen, u
                     // the deswizzler reads level lv of layer ly at its offset in the whole storage, and writes row y at y * pitch: part holds just this run's bytes
                     if (nvn_deswizzle_rows(d, lv, ly, (const uint8_t *)((uintptr_t)part - (uintptr_t)so), s.ptr - (size_t)y0 * pitch, pitch, y0, y1)) {
                         VRED_ONCE("texture serial %llu format %#x target %d: no CPU deswizzle", (unsigned long long)im->serial, d->format, d->target); goto out; }
+                    if (check_mip && !rt && ly < 64) {
+                        if (i == 0 && !vka_float_buf_has_nan(s.ptr, sz, f->vk)) l0_clean |= 1ull << ly;
+                        else if (i > 0 && (l0_clean & (1ull << ly)) && !(need_regen & (1ull << ly)) && vka_float_buf_has_nan(s.ptr, sz, f->vk)) need_regen |= 1ull << ly;
+                    }
                     up += sz;
                 }
                 uint32_t py0 = y0 * f->bh, py1 = y1 * f->bh > h ? h : y1 * f->bh;
@@ -1273,6 +1318,7 @@ static void upload_sparse_parts(vka_img *im, VkCommandBuffer cb, uint64_t gen, u
         }
     }
 out:
+    if (cb && need_regen) for (uint32_t ly = 0; ly < im->layers && ly < 64; ly++) if (need_regen & (1ull << ly)) vka_regen_mips(im, cb, ly);
     free(part); free(bst);
     static _Atomic int nl; if (nsub && atomic_fetch_add(&nl, 1) < 64)
         VLOG("sparse texture serial %llu %ux%u layers %u levels %u+%u of %u format %#x: %u levels x layers uploaded (%u with nothing mapped), %.1f MiB through staging, %.1f MiB of zero texels, %.1f MiB of pages mapped behind them%s",
@@ -2187,14 +2233,21 @@ cut:;
     free(parts);
     // A piece that could not be deswizzled ends the upload there, as on the serial path: the pieces before it are copied, it and those after it are not
     if (fail) VRED_ONCE("texture serial %llu format %#x target %d: no CPU deswizzle", (unsigned long long)t->serial, d->format, d->target);
-    uint64_t bytes = 0;
+    uint64_t bytes = 0, l0_clean = 0, need_regen = 0;
+    int check_mip = VKA_ENV("DM_VK_FIX_MIPGEN", 1) && f->kind == 0 && f->bw == 1 && !is3d && im->levels > 1 && im->layers <= 64;
     for (uint32_t i = 0; i < k; i++) {
         piece_t *q = &pc[i];
         if (atomic_load(&q->bad)) break;
+        size_t piece_bytes = q->pitch * q->by * q->z;
+        if (check_mip && q->ly < 64) {
+            if (q->lv == 0 && !vka_float_buf_has_nan(q->s.ptr, piece_bytes, f->vk)) l0_clean |= 1ull << q->ly;
+            else if (q->lv > 0 && (l0_clean & (1ull << q->ly)) && !(need_regen & (1ull << q->ly)) && vka_float_buf_has_nan(q->s.ptr, piece_bytes, f->vk)) need_regen |= 1ull << q->ly;
+        }
         VkBufferImageCopy c = {q->s.off, q->bx * f->bw, q->by * f->bh, {im->aspect, q->lv, q->ly, 1}, {0, 0, 0}, {q->w, q->h, q->z}};
         vk.vkCmdCopyBufferToImage(cb, q->s.buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-        bytes += q->pitch * q->by * q->z;
+        bytes += piece_bytes;
     }
+    if (need_regen) for (uint32_t ly = 0; ly < im->layers && ly < 64; ly++) if (need_regen & (1ull << ly)) vka_regen_mips(im, cb, ly);
     free(pc);
     *nbytes = bytes;
     return 1;
@@ -2215,6 +2268,8 @@ static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *n
     // A sparse pool's texture: gathered from its page table by bands, unmapped ones as zero texels (until 2026-11-03 a copy of its whole range was made first)
     if (im->vpool) { if (!im->vbind) upload_sparse_parts(im, cb, 0, 0, 1, 0); return; }   // (a GPU-written one's content is the GPU's: sparse_bind)
     uint8_t *part = NULL; const uint8_t *src = t->mem;
+    uint64_t l0_clean = 0, need_regen = 0;
+    int check_mip = VKA_ENV("DM_VK_FIX_MIPGEN", 1) && f->kind == 0 && f->bw == 1 && !linear && !is3d && im->levels > 1 && im->layers <= 64;
     for (uint32_t lv = 0; lv < (linear ? 1 : im->levels); lv++) {
         uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = is3d ? (im->depth >> lv ? im->depth >> lv : 1) : 1;
         uint32_t bx = (w + f->bw - 1) / f->bw, by = (h + f->bh - 1) / f->bh;
@@ -2232,12 +2287,17 @@ static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *n
                 }
                 static _Atomic int nz; if (zb && atomic_fetch_add(&nz, 1) < 64) VLOG("NaN scan: upload of serial %llu format %#x level %u layer %u: %llu of %llu blocks all zero (storage %p)", (unsigned long long)t->serial, d->format, lv, ly, (unsigned long long)zb, (unsigned long long)nb, (const void *)t->mem);
             }
+            if (check_mip && ly < 64) {
+                if (lv == 0 && !vka_float_buf_has_nan(s.ptr, piece, f->vk)) l0_clean |= 1ull << ly;
+                else if (lv > 0 && (l0_clean & (1ull << ly)) && !(need_regen & (1ull << ly)) && vka_float_buf_has_nan(s.ptr, piece, f->vk)) need_regen |= 1ull << ly;
+            }
             VkBufferImageCopy c = {s.off, bx * f->bw, by * f->bh, {im->aspect, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
             vk.vkCmdCopyBufferToImage(cb, s.buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
             bytes += piece;
             if (!(cb = vka_up_point(cb))) { free(part); *nbytes = bytes; return; }
         }
     }
+    if (need_regen) for (uint32_t ly = 0; ly < im->layers && ly < 64; ly++) if (need_regen & (1ull << ly)) vka_regen_mips(im, cb, ly);
     free(part);
     *nbytes = bytes;
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VLOG("texture serial %llu %ux%u format %#x: %llu bytes uploaded from guest memory", (unsigned long long)t->serial, im->w, im->h, d->format, (unsigned long long)bytes);
