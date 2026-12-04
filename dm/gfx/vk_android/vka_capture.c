@@ -280,10 +280,12 @@ static const char *cap_where(const uint64_t *field) {
     if (g_cap_where_base && off < (64u << 20)) snprintf(b, sizeof b, "%s, field +%llu", g_cap_where, (unsigned long long)off); else strlcpy(b, g_cap_where, sizeof b);
     return b;
 }
+extern int nvn_sparse_live_addr(const void *pool, uint64_t a);
 static int cap_enc_addr(void *ctx, uint64_t *field, uint64_t len, int writable) {
     (void)ctx; (void)writable;
     uint64_t v = *field; if (!v) return 1;
     int i = cap_reg_find(v);
+    if (i < 0 && nvn_sparse_live_addr(NULL, v)) return 1;
     if (i < 0 && len && len <= (1u << 20) && nvn_host_readable(v, len)) {
         for (uint32_t k = 0; k < g_cap_nreg; k++) if (g_cap_reg[k].lo < v + len && v < g_cap_reg[k].lo + g_cap_reg[k].size) { cap_fail("a record's memory straddles a region");
             CRED("%#llx (%llu bytes) straddles region %#llx (%llu bytes): %s", (unsigned long long)v, (unsigned long long)len, (unsigned long long)g_cap_reg[k].lo, (unsigned long long)g_cap_reg[k].size, cap_where(field)); return 1; }
@@ -303,9 +305,10 @@ static uint64_t cap_pool_obj(const pool_t *p) {
     uint8_t k[8 + sizeof(pool_t)]; memcpy(k, &p, 8); memcpy(k + 8, p, sizeof *p);
     void *have = nvn_hm_get(&g_cap_pool, k); if (have) return cap_obj(CAP_K_POOL, (uint64_t)(uintptr_t)have - 1);
     uint32_t idx = g_cap_npool++; nvn_hm_put(&g_cap_pool, k, (void *)(uintptr_t)(idx + 1));
-    cap_pobj o = {idx, p->flags, (uint64_t)(uintptr_t)p->mem, p->size, p->vmode, 0};
-    if (p->vmode == 2) cap_fail("a sparse virtual pool (page tables are not captured)");
-    cap_enc_addr(NULL, &o.mem, 0, 0); cap_buf_put(&g_cap_pobj, &o, sizeof o);
+    int sp = (p->vmode == 2) || (p->vp != NULL);
+    cap_pobj o = {idx, p->flags, (uint64_t)(uintptr_t)p->mem, p->size, sp ? 2 : p->vmode, 0};
+    if (!sp) cap_enc_addr(NULL, &o.mem, 0, 0);
+    cap_buf_put(&g_cap_pobj, &o, sizeof o);
     return cap_obj(CAP_K_POOL, idx);
 }
 static uint64_t cap_vpool_pa(uint64_t a, uint64_t len) {
@@ -321,6 +324,7 @@ static uint64_t cap_vpool_pa(uint64_t a, uint64_t len) {
 static int cap_in_pool(const tex_t *t) {
     if (!t->mem) return 1;
     uint64_t addr = (uint64_t)(uintptr_t)t->mem;
+    if (t->pool && nvn_sparse_live_addr(t->pool, addr)) return 1;
     int r = cap_reg_find(addr);
     if (r >= 0 && !g_cap_reg[r].kind && addr + t->L.size <= g_cap_reg[r].lo + g_cap_reg[r].size) return 1;
     uint64_t pa = cap_vpool_pa(addr, t->L.size);
@@ -330,7 +334,7 @@ static int cap_in_pool(const tex_t *t) {
 }
 static void cap_tex_enc(tex_t *t, const char *what) {
     if (!cap_in_pool(t)) { t->mem = NULL; t->pool = NULL; g_cap_nostore++; }
-    else if (t->mem && cap_reg_find((uint64_t)(uintptr_t)t->mem) < 0) {
+    else if (t->mem && !(t->pool && nvn_sparse_live_addr(t->pool, (uint64_t)(uintptr_t)t->mem)) && cap_reg_find((uint64_t)(uintptr_t)t->mem) < 0) {
         uint64_t pa = cap_vpool_pa((uint64_t)(uintptr_t)t->mem, t->L.size);
         if (pa) t->mem = (uint8_t *)(uintptr_t)pa;
     }
@@ -542,26 +546,36 @@ static void cap_vpool(uint32_t submit) {
     uint64_t *va = malloc((size_t)m * 8), *pa = malloc((size_t)m * 8), *sz = malloc((size_t)m * 8);
     if (!va || !pa || !sz) { free(va); free(pa); free(sz); return; }
     int n = MIN(vka_cap_vpool(va, pa, sz, m), m);
-    cap_buf bb = {0};
+    cap_buf bb = {0}, pb = {0};
     g_cap_nvp = 0;
     if (n > 0) {
         g_cap_vp = realloc(g_cap_vp, (size_t)n * sizeof *g_cap_vp);
         for (int i = 0; i < n; i++) {
             if (!sz[i]) continue;
-            int r = cap_reg_find(pa[i]);
-            if (r < 0 || g_cap_reg[r].lo + g_cap_reg[r].size < pa[i] + sz[i]) {
-                if (r < 0 && cap_reg_find(pa[i] + sz[i] - 1) < 0) cap_reg_add(pa[i], sz[i], 0);
-            }
             if (g_cap_vp) g_cap_vp[g_cap_nvp++] = (cap_vp_ent){va[i], pa[i], sz[i]};
-            uint64_t enc_pa = pa[i];
-            cap_enc_addr(NULL, &enc_pa, sz[i], 0);
-            if (!cap_is_addr(enc_pa)) continue;
-            cap_vpol v = {va[i], enc_pa, sz[i]};
-            cap_buf_put(&bb, &v, sizeof v);
+            uint64_t cva = va[i], cpa = pa[i], rem = sz[i];
+            while (rem > 0) {
+                int r = cap_reg_find(cpa);
+                uint64_t chunk = rem;
+                if (r >= 0) {
+                    uint64_t avail = (g_cap_reg[r].lo + g_cap_reg[r].size) - cpa;
+                    if (chunk > avail) chunk = avail;
+                } else {
+                    for (uint32_t k = 0; k < g_cap_nreg; k++)
+                        if (g_cap_reg[k].lo > cpa && g_cap_reg[k].lo - cpa < chunk) chunk = g_cap_reg[k].lo - cpa;
+                    r = cap_reg_add(cpa, chunk, 0);
+                    cap_padd pa_rec = {cap_addr(g_cap_rid[r], 0), chunk};
+                    cap_buf_put(&pb, &pa_rec, sizeof pa_rec);
+                }
+                cap_vpol v = {cva, cap_addr(g_cap_rid[r], cpa - g_cap_reg[r].lo), chunk};
+                cap_buf_put(&bb, &v, sizeof v);
+                cva += chunk; cpa += chunk; rem -= chunk;
+            }
         }
     }
+    if (pb.n) cap_put(&g_cap_w, CAP_PADD, submit, pb.p, pb.n, 0);
     if (bb.n) cap_put(&g_cap_w, CAP_VPOL, submit, bb.p, bb.n, 0);
-    cap_buf_free(&bb); free(va); free(pa); free(sz);
+    cap_buf_free(&pb); cap_buf_free(&bb); free(va); free(pa); free(sz);
 }
 // A region's bytes go straight from guest memory to the file, after their hashes are taken: a write after the hash shows as a change at the next submit (no copy of up to
 // a whole pool in memory, which a phone running the game cannot spare)

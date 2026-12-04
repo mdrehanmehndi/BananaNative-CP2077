@@ -256,11 +256,15 @@ static pfb_twin *g_tw; static size_t g_ntw, g_twcap; static pthread_mutex_t g_tw
 static _Atomic uint64_t g_pfb_mods, g_pfb_sites, g_pfb_early, g_pfb_blind;
 static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m) {
     unsigned fl = vka_tex_pfb_flags();
-    if (!fl || !ci || !ci->pCode || ci->codeSize < 20) return g_csm_next(d, ci, a, m);
+    const uint32_t *code = ci ? ci->pCode : NULL; size_t nw = ci ? ci->codeSize / 4 : 0;
+    uint32_t *ng = NULL; size_t ngw = 0; int ngs = 0;
+    if (VKA_ENV("DM_VK_NAN_GUARD", 0) && code && nw >= 5 && (ng = vka_spv_nan_guard(code, nw, &ngw, &ngs))) { code = ng; nw = ngw; }
+    if (!fl || !ci || !code || nw < 5) { if (ng) { VkShaderModuleCreateInfo c2 = *ci; c2.codeSize = nw * 4; c2.pCode = code; VkResult r = g_csm_next(d, &c2, a, m); free(ng); return r; } return g_csm_next(d, ci, a, m); }
     size_t on = 0; int sites = 0, kind = 0; char err[200] = "";
-    uint32_t *o = vka_spv_pool_fb(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl, DMSH_VK_SPEC_ALPHA_FUNC, &on, &sites, &kind, err, sizeof err);
+    uint32_t *o = vka_spv_pool_fb(code, nw, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl, DMSH_VK_SPEC_ALPHA_FUNC, &on, &sites, &kind, err, sizeof err);
     if (!o) {
         if (err[0]) { uint64_t n = atomic_fetch_add(&g_pfb_blind, 1); if (n < 8) VRED("texture pool reads: a module's pool reads report nothing (%s): a texture it alone reads through the pool is not made", err); }
+        if (ng) { VkShaderModuleCreateInfo c2 = *ci; c2.codeSize = nw * 4; c2.pCode = code; VkResult r = g_csm_next(d, &c2, a, m); free(ng); return r; }
         return g_csm_next(d, ci, a, m);
     }
     VkShaderModuleCreateInfo c2 = *ci; c2.codeSize = on * 4; c2.pCode = o;
@@ -281,11 +285,12 @@ static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *c
         if (lm || !l) {   // no twin: the module without the mode serves every pipeline (late tests: correct, slower)
             if (lm) g_dsm_next(d, lm, a);
             g_dsm_next(d, *m, a); *m = VK_NULL_HANDLE;
-            uint32_t *w2 = vka_spv_pool_fb(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)VKA_PFB_EARLY, DMSH_VK_SPEC_ALPHA_FUNC, &ln, &ls, &lk, err, sizeof err);
-            if (!w2) return g_csm_next(d, ci, a, m);
+            uint32_t *w2 = vka_spv_pool_fb(code, nw, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)VKA_PFB_EARLY, DMSH_VK_SPEC_ALPHA_FUNC, &ln, &ls, &lk, err, sizeof err);
+            if (!w2) { if (ng) { c2.codeSize = nw * 4; c2.pCode = code; r = g_csm_next(d, &c2, a, m); free(ng); return r; } return g_csm_next(d, ci, a, m); }
             c2.codeSize = ln * 4; c2.pCode = w2; r = g_csm_next(d, &c2, a, m); free(w2);
         }
     }
+    free(ng);
     if (nm == 1 || !(nm & (nm - 1)))
         VLOG("texture pool reads: %llu modules report the pool IDs they read (%llu reads given the code, %llu pixel modules with early depth tests and a twin without, %llu refused; DM_VK_POOL_FB=0 off)",
              (unsigned long long)nm, (unsigned long long)atomic_load(&g_pfb_sites), (unsigned long long)atomic_load(&g_pfb_early), (unsigned long long)atomic_load(&g_pfb_blind));
@@ -413,7 +418,7 @@ static void gs_fill(uint64_t key, int stage, uint32_t **w, size_t *nb) {
 // The library's words for a module, made ready for this device: subgroups of one lane where the stage has none (single_lane), a geometry shader's empty runs filled (gs_fill)
 static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {
     if (e->flags & DMSH_VK_F_SUBGROUP) single_lane(key, e->stage, w, nb);
-    if ((e->flags & DMSH_VK_F_SUBGROUP) && !runs_one_lane(key, e->stage) && VKA_ENV("DM_VK_SHUFFLE_OPT", V.driver_id == VK_DRIVER_ID_MESA_TURNIP)) {
+    if ((e->flags & DMSH_VK_F_SUBGROUP) && !runs_one_lane(key, e->stage) && (e->stage != DMSH_VK_STAGE_FS || VKA_ENV("DM_VK_SHUFFLE_OPT_FS", 0)) && VKA_ENV("DM_VK_SHUFFLE_OPT", 0)) {
         size_t on = 0; int nr = 0, nb_ = 0; char err[160] = "";
         uint32_t *o = vka_spv_shuffle_opt(*w, *nb / 4, 0, &on, &nr, &nb_, err, sizeof err);
         if (o) {

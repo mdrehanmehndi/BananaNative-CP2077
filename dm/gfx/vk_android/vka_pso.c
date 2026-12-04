@@ -1375,7 +1375,9 @@ static void *as_main(void *a) {
 }
 static int g_as_n;
 static void as_start(void) {
-    int v = VKA_ENV("DM_VK_PSO_ASYNC", 0); v = v < 0 ? 0 : v > 4 ? 4 : v;
+    int v = VKA_ENV("DM_VK_PSO_ASYNC", 0);
+    if (v > 0 && v < 2 && VKA_ENV("DM_VK_RAM_SAVER", 0) < 2) v = 2;
+    v = v < 0 ? 0 : v > 4 ? 4 : v;
     g_as_order = VKA_ENV("DM_VK_PSO_ORDER", 1) != 0; { int f = VKA_ENV("DM_VK_PSO_FAIR_MS", 2000); g_as_fair_ns = f > 0 ? (uint64_t)f * 1000000ull : (uint64_t)INT64_MAX; }   // (0: the oldest never takes a turn)
     for (int i = 0; i < v; i++) { pthread_t th; if (!vka_compiler_thread(&th, as_main, NULL)) { pthread_detach(th); g_as_n++; } }
     if (v) VLOG("asynchronous pipelines: %d of %d background threads (DM_VK_PSO_ASYNC): a pipeline the cache lacks is made off the frame path and its draws are skipped until then", g_as_n, v);
@@ -1411,8 +1413,17 @@ void vka_pso_async_line(char *out, size_t n) {
 }
 static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k, int prewarm, int *made) {
     *made = 0;
-    int async = !prewarm && !sh[7] && as_threads() > 0, kept = async && !vka_pso_redrawn;
-    if (kept) async = 0;   // a pass into a target the game keeps: its draws must not be skipped (vka_draw.c pass_redrawn)
+    // Allow 1-shot non-redrawn targets to compile synchronously unless this frame already spent >150 ms compiling, preventing both missing 1-shot skin composites and watchdog stalls
+    static _Atomic uint64_t g_sync_frame, g_sync_frame_ns;
+    uint64_t vka_frame(void);
+    uint64_t f = vka_frame();
+    if (atomic_load_explicit(&g_sync_frame, memory_order_relaxed) != f) {
+        atomic_store_explicit(&g_sync_frame, f, memory_order_relaxed);
+        atomic_store_explicit(&g_sync_frame_ns, 0, memory_order_relaxed);
+    }
+    int async = !prewarm && !sh[7] && as_threads() > 0;
+    int kept = async && !vka_pso_redrawn && atomic_load_explicit(&g_sync_frame_ns, memory_order_relaxed) < 150000000ull;
+    if (kept) async = 0;
     pthread_mutex_lock(&g_mu);
     gval *g = km_get(&g_gfx, fk, h);
     if (g) {
@@ -1454,6 +1465,7 @@ static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader 
     }
     if (kept) atomic_fetch_add(&g_as_kept, 1);
     gfx_build(g, len, sh, lay, k, prewarm, 0, t_make);
+    if (kept) atomic_fetch_add_explicit(&g_sync_frame_ns, now_ns() - t_make, memory_order_relaxed);
     *made = 1;
     return g;
 }

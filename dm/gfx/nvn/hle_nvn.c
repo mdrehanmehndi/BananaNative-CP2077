@@ -3397,6 +3397,40 @@ int nvn_sparse_any(const void *pool, uint64_t a, uint64_t n) {   // some page of
     pthread_mutex_lock(&g_vp_mu); int in = vpool_at(pool, a) != NULL; pthread_mutex_unlock(&g_vp_mu);
     return in && vpt_walk(pool, a, n, ~0ull, run_any, 0);
 }
+int nvn_sparse_live_addr(const void *pool, uint64_t a) {
+    if (!a) return 0;
+    pthread_mutex_lock(&g_vp_mu);
+    struct vpool *v = vpool_at(pool, a);
+    int ok = v != NULL && (!pool || (const void *)v->pool == pool);
+    pthread_mutex_unlock(&g_vp_mu);
+    return ok;
+}
+void nvn_sparse_replay_pool(void *pool_ptr) {
+    pool_t *o = (pool_t *)pool_ptr;
+    if (!o || !o->mem || !o->size || o->vp) return;
+    struct vpool *v = calloc(1, sizeof *v);
+    if (!v || !(v->pt = calloc((o->size + (2u << 20) - 1) >> 21, sizeof *v->pt))) die("sparse replay pool allocation failed");
+    v->pool = o; v->base = o->mem; v->len = o->size; v->size = o->size;
+    pthread_mutex_lock(&g_vp_mu);
+    if (g_nvp == g_cvp && !(g_vp = realloc(g_vp, (g_cvp = g_cvp ? 2 * g_cvp : 64) * sizeof *g_vp))) die("sparse replay pool table allocation failed");
+    int at = g_nvp; while (at > 0 && g_vp[at - 1]->base > v->base) at--;
+    memmove(&g_vp[at + 1], &g_vp[at], (size_t)(g_nvp - at) * sizeof *g_vp);
+    g_vp[at] = v; g_nvp++; o->vp = v; o->vmode = 2;
+    pthread_mutex_unlock(&g_vp_mu);
+}
+void nvn_sparse_replay_map(uint64_t va, uint64_t pa, uint64_t size) {
+    if (!va || !size) return;
+    pthread_mutex_lock(&g_vp_mu);
+    struct vpool *v = vpool_at(NULL, va);
+    if (v && va >= (uint64_t)(uintptr_t)v->base) {
+        uint64_t voff = va - (uint64_t)(uintptr_t)v->base;
+        if (voff < v->size) {
+            uint64_t len = size > v->size - voff ? v->size - voff : size;
+            vpt_set(v, voff, len, pa ? (const uint8_t *)(uintptr_t)pa : NULL);
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+}
 NVN(nvnCommandBufferDrawElementsIndirect, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, NVNbufferAddress ib, NVNbufferAddress ind) {
     rec_draw_idx(c, (p_draw_idx){pr, it, 0, 0, 0, 1, ib, ind});
 }

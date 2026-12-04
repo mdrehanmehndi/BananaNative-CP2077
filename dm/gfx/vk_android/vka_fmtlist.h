@@ -7,7 +7,7 @@
 #define VKA_FMTLIST_H
 #include <stdint.h>
 
-enum { VKFL_MAX = 4 };   // learned formats one image takes at most (vka_tex.c VL_PER_IMAGE)
+enum { VKFL_MAX = 16 };   // learned formats one image takes at most (vka_tex.c VL_PER_IMAGE)
 typedef struct {
     int any;                 // DM_VK_UBWC=0: MUTABLE_FORMAT without a list, views of any format
     uint32_t alt;            // the one other format its views may take (its sRGB twin), or 0 (VK_FORMAT_UNDEFINED)

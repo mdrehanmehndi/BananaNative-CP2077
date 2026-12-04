@@ -922,6 +922,7 @@ static int vka_addr_lookup(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceS
     if (ok) { if (buf) *buf = g->buf; if (off) *off = addr - g->buf_lo; if (bda) *bda = g->bda ? g->bda + (addr - g->buf_lo) : 0; }
     return ok;
 }
+void mtl_pool_need(const void *addr, uint64_t len, const char *why);
 int vka_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDeviceAddress *bda) {
     if (vka_addr_lookup(addr, len, buf, off, bda)) return 1;
     if (addr >= atomic_load_explicit(&g_va_min, memory_order_acquire) && addr < atomic_load_explicit(&g_va_max, memory_order_acquire)) {
@@ -931,7 +932,9 @@ int vka_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDe
             return vka_addr_lookup(addr, len, buf, off, bda);
         }
     }
-    return 0;
+    uint64_t need = (len && len <= (16ull << 20)) ? len : 1;
+    mtl_pool_need((const void *)(uintptr_t)addr, need, "a placed lookup");
+    return vka_addr_lookup(addr, len, buf, off, bda);
 }
 int vka_cpu_ptr(uint64_t addr, uint64_t len, const void **ptr) {
     seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp);
@@ -962,6 +965,11 @@ uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *
             mtl_pool_need((const void *)(uintptr_t)addr, need ? need : 1, "a virtual pool address");
             g = lookup((uintptr_t)addr, &tmp);
         }
+    }
+    if (!g) {
+        uint64_t need = (len && len <= (1ull << 20)) ? len : 1;
+        mtl_pool_need((const void *)(uintptr_t)addr, need, "a placed lookup");
+        g = lookup((uintptr_t)addr, &tmp);
     }
     uint64_t n = 0;
     if (g) { n = g->hi - addr; if (n > len) n = len; *buf = g->buf; *off = addr - g->buf_lo; }
@@ -1156,7 +1164,7 @@ static void parts_mark(pool_ent *p, uintptr_t lo, uintptr_t hi) {   // caller ho
 // joined bytes twice (the new allocation before the old ones are freed): at most DM_VK_PLACE_JOIN_MB (256) a join; a larger run stays in parts ([RED], as before;
 // 0 = no joins). Only segments the pool alone holds are joined (a segment shared with another pool keeps its own memory). Pools placed whole after parts are not
 // joined either (a whole-pool ask: every range across the parts' ends; their bytes would be the whole pool twice)
-enum { NJOIN = 32 };
+enum { NJOIN = 256 };
 static struct { uint64_t id; uintptr_t a, e; const char *why; } g_join[NJOIN];   // the asks across parts, by pool (under g_pmu)
 static int g_njoin; static _Atomic int g_join_n;   // (g_join_n: the count, read without the lock by vka_mem_join_due)
 static uint64_t join_cap(void) { static int64_t v = -1; if (v < 0) { v = (int64_t)VKA_ENV("DM_VK_PLACE_JOIN_MB", 256) << 20; if (v < 0) v = 0; if (!v) VLOG("DM_VK_PLACE_JOIN_MB=0: parts of a pool that a range given to the GPU lies across are not joined"); } return (uint64_t)v; }

@@ -1814,15 +1814,15 @@ uint32_t *vka_spv_shuffle_opt(const uint32_t *w, size_t nw, int allow_bc, size_t
     uint8_t *act = calloc(nw, 1);   // 1 = replace OpGNUShuffle with OpCopyObject, 2 = replace OpSelect with 5x ShuffleXor, 3 = replace OpGNUShuffle with BroadcastFirst
     if (!def_off || !bi_subid || !is_subid_load || !has_const || !cval || !act) FAIL("out of memory");
 
-    uint32_t t_u32 = 0, t_i32 = 0, glsl_id = 0; size_t first_fn = nw, cap_off = 5; int has_shuf_cap = 0, has_ballot_cap = 0, has_arith_cap = 0;
+    uint32_t t_u32 = 0, t_i32 = 0, glsl_id = 0, c32_id = 0; size_t first_fn = nw, cap_off = 5; int has_shuf_cap = 0, has_ballot_cap = 0, has_arith_cap = 0, has_clust_cap = 0;
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16; (void)op;
         if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
-        if (op == OpCap && len >= 2) { cap_off = i + len; if (w[i + 1] == 65) has_shuf_cap = 1; else if (w[i + 1] == 64) has_ballot_cap = 1; else if (w[i + 1] == 66) has_arith_cap = 1; }
+        if (op == OpCap && len >= 2) { cap_off = i + len; if (w[i + 1] == 65) has_shuf_cap = 1; else if (w[i + 1] == 64) has_ballot_cap = 1; else if (w[i + 1] == 63) has_arith_cap = 1; else if (w[i + 1] == 67) has_clust_cap = 1; }
         else if (op == OpExtImport && len >= 5 && !memcmp(&w[i + 2], "GLSL.std.450", 12)) glsl_id = w[i + 1];
         else if (op == OpDecorate && len >= 4 && w[i + 2] == DecBuiltIn && w[i + 3] == BISubgroupLocalInvocationId && w[i + 1] < bound) bi_subid[w[i + 1]] = 1;
         else if (op == OpTypeInt && len >= 4 && w[i + 2] == 32) { if (!w[i + 3]) t_u32 = w[i + 1]; else t_i32 = w[i + 1]; }
-        else if (op == OpConstant && len >= 4 && w[i + 2] < bound && (w[i + 1] == t_u32 || w[i + 1] == t_i32)) { has_const[w[i + 2]] = 1; cval[w[i + 2]] = w[i + 3]; }
+        else if (op == OpConstant && len >= 4 && w[i + 2] < bound && (w[i + 1] == t_u32 || w[i + 1] == t_i32)) { has_const[w[i + 2]] = 1; cval[w[i + 2]] = w[i + 3]; if (w[i + 1] == t_u32 && w[i + 3] == 32 && !c32_id) c32_id = w[i + 2]; }
         else if (op == OpFunction && first_fn == nw) first_fn = i;
         if (i >= first_fn) {
             uint32_t rid = 0;
@@ -1898,15 +1898,16 @@ uint32_t *vka_spv_shuffle_opt(const uint32_t *w, size_t nw, int allow_bc, size_t
     }
     if (!nred_found && !nbc_found) goto none;
 
-    uint32_t nb = bound;
+    uint32_t nb = bound, mk_c32 = (nred_found && !c32_id) ? nb++ : 0; if (mk_c32) c32_id = mk_c32;
     vec_t o = {0};
     if (!put_n(&o, w, 5)) FAIL("out of memory");
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16; (void)op;
-        if (i == cap_off && nred_found && !has_arith_cap) {
-            uint32_t cap[2] = {2u << 16 | OpCap, 66 /*GroupNonUniformArithmetic*/};
-            if (!put_n(&o, cap, 2)) FAIL("out of memory");
+        if (i == cap_off && nred_found) {
+            if (!has_arith_cap) { uint32_t cap[2] = {2u << 16 | OpCap, 63}; if (!put_n(&o, cap, 2)) FAIL("out of memory"); }
+            if (!has_clust_cap) { uint32_t cap[2] = {2u << 16 | OpCap, 67}; if (!put_n(&o, cap, 2)) FAIL("out of memory"); }
         }
+        if (i == first_fn && mk_c32) { uint32_t c32[4] = {4u << 16 | OpConstant, t_u32, mk_c32, 32}; if (!put_n(&o, c32, 4)) FAIL("out of memory"); }
         if (act[i] == 1) {
             uint32_t x[4] = {4u << 16 | OpCopyObject, w[i + 1], w[i + 2], w[i + 4]};
             if (!put_n(&o, x, 4)) FAIL("out of memory");
@@ -1942,8 +1943,8 @@ uint32_t *vka_spv_shuffle_opt(const uint32_t *w, size_t nw, int allow_bc, size_t
                 case 42: gnu_op = 357; break; /*UMax*/
                 }
             }
-            uint32_t gx[6] = {6u << 16 | gnu_op, r->t_acc, out_id, r->scope, 0 /*Reduce*/, cur_v};
-            if (!put_n(&o, gx, 6)) FAIL("out of memory");
+            uint32_t gx[7] = {7u << 16 | gnu_op, r->t_acc, out_id, r->scope, 3 /*ClusteredReduce*/, cur_v, c32_id};
+            if (!put_n(&o, gx, 7)) FAIL("out of memory");
             i += len; continue;
         }
         if (!put_n(&o, w + i, len)) FAIL("out of memory");
@@ -1960,4 +1961,112 @@ fail:
     free(def_off); free(bi_subid); free(is_subid_load); free(has_const); free(cval); free(act);
     return NULL;
 #undef FAIL
+}
+
+uint32_t *vka_spv_nan_guard(const uint32_t *w, size_t nw, size_t *out_nw, int *sites) {
+    if (sites) *sites = 0;
+    if (nw < 5 || w[0] != 0x07230203) return NULL;
+    const char *st_e = getenv("DM_VK_NAN_STAGE"), *ci_e = getenv("DM_VK_NAN_CINF"), *cm_e = getenv("DM_VK_NAN_CMAX"); int allow_f = !st_e || st_e[0] != 'c', allow_c = !st_e || st_e[0] != 'f', c_inf = !ci_e || ci_e[0] != '0', c_max = !cm_e || cm_e[0] != '0';
+    uint32_t B = w[3], nb = B, tb = 0, tf32 = 0, chi = 0, clo = 0, mkb[5] = {0};
+    uint8_t *isf = calloc(B,1), *bi = calloc(B,1), *optr = calloc(B,1), *isi = calloc(B,1), *icv = calloc(B,1), *ocomp = calloc(B,1);
+    uint32_t *vc = calloc(B,4), *vl = calloc(B,4), *pt = calloc(B,4), *bv = calloc(5,4), *rt = calloc(B,4), *vt = calloc(B,4), *obase = calloc(B,4), *zt = NULL, *hi = NULL, *lo = NULL;
+    vec_t o = {0}; size_t ffn = nw; int isf_s = 0, isc_s = 0, ns = 0;
+    if (!isf||!bi||!optr||!isi||!icv||!ocomp||!vc||!vl||!pt||!bv||!rt||!vt||!obase) goto fail;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i]&0xffff, ln = w[i]>>16; if (!ln || i+ln > nw) break;
+        if (op==15 && ln>=3) { if (w[i+1]==4 && allow_f) isf_s=1; else if (w[i+1]==5 && allow_c) isc_s=1; }
+        else if (op==71 && ln>=4 && w[i+2]==11 && w[i+1]<B) bi[w[i+1]]=1;
+        else if (op==20 && ln>=2 && !tb) tb=w[i+1];
+        else if (op==21 && ln>=4 && w[i+1]<B && w[i+2]==32) isi[w[i+1]]=1;
+        else if (op==43 && ln==4 && w[i+1]<B && isi[w[i+1]] && w[i+2]<B && w[i+3]<=3) icv[w[i+2]]=(uint8_t)(w[i+3]+1);
+        else if (op==22 && ln>=3 && w[i+1]<B) { isf[w[i+1]]=1; if (w[i+2]==32 && !tf32) tf32=w[i+1]; }
+        else if (op==23 && ln>=4 && w[i+1]<B) { vc[w[i+1]]=w[i+2]; vl[w[i+1]]=w[i+3]; if (w[i+2]==tb && w[i+3]>=2 && w[i+3]<=4 && !bv[w[i+3]]) bv[w[i+3]]=w[i+1]; }
+        else if (op==32 && ln>=4 && w[i+1]<B && w[i+2]==3) pt[w[i+1]]=w[i+3];
+        else if ((op==59 && ln>=4 && w[i+2]<B && w[i+3]==3 && !bi[w[i+2]]) || ((op==65||op==66) && ln>=4 && w[i+2]<B && w[i+3]<B && optr[w[i+3]])) {
+            uint32_t pty=w[i+1], vty=pty<B?pt[pty]:0, cty=vty<B&&vc[vty]?vc[vty]:vty;
+            if (cty && cty<B && isf[cty]) { optr[w[i+2]]=1; rt[w[i+2]]=pty; obase[w[i+2]] = (op==59) ? w[i+2] : (obase[w[i+3]] ? obase[w[i+3]] : w[i+3]); if ((op==65||op==66) && ln==5 && w[i+4]<B && icv[w[i+4]]) ocomp[w[i+2]]=icv[w[i+4]]; }
+        } else if (isf_s && op==62 && ln>=3 && w[i+1]<B && optr[w[i+1]]) ns++;
+        if (op==54 && ffn==nw) ffn=i;
+        if (ln>=3 && w[i+1]<B && w[i+2]<B) {
+            int ic = (ffn==nw) && (op==1||op==43||op==44||op==46||op==50||op==51||op==52);
+            if (ic || (ffn!=nw && op!=54)) { uint32_t vty=w[i+1], cty=vc[vty]?vc[vty]:vty; if (cty && cty<B && isf[cty]) vt[w[i+2]]=vty; }
+        }
+        if (isc_s && ffn!=nw && op==99 && ln>=4 && w[i+3]<B && vt[w[i+3]]) ns++;
+        i += ln;
+    }
+    if ((!isf_s && !isc_s) || !ns || ffn==nw) goto fail;
+    uint32_t mkb0 = tb ? 0 : nb++; if (!tb) tb = mkb0;
+    if (!(zt = calloc(B,4)) || !(hi = calloc(B,4)) || !(lo = calloc(B,4))) goto fail;
+    for (size_t i = ffn; i < nw;) {
+        uint32_t op = w[i]&0xffff, ln = w[i]>>16, vty = 0; if (!ln || i+ln > nw) break;
+        if (isf_s && op==62 && ln>=3 && w[i+1]<B && optr[w[i+1]]) vty = pt[rt[w[i+1]]];
+        else if (isc_s && op==99 && ln>=4 && w[i+3]<B && vt[w[i+3]]) { vty = vt[w[i+3]]; if (c_max && tf32 && (vty==tf32 || vc[vty]==tf32)) { if (!chi) { chi=nb++; clo=nb++; } if (vty==tf32) { hi[vty]=chi; lo[vty]=clo; } else if (!hi[vty]) { hi[vty]=nb++; lo[vty]=nb++; } } }
+        if (vty && vty<B) { uint32_t n=vl[vty]?vl[vty]:1; if (n>=2&&n<=4&&!bv[n]) mkb[n]=bv[n]=nb++; if (!zt[vty]) zt[vty]=nb++; }
+        i += ln;
+    }
+    if (!put_n(&o, w, 5)) goto fail;
+    uint32_t rb_var[8], rb_id[8]; int rb_n = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i]&0xffff, ln = w[i]>>16; const uint32_t *in = w + i;
+        if (op == 248) rb_n = 0;
+        if (i == ffn) {
+            if (mkb0) { uint32_t x[]={2u<<16|20, mkb0}; if (!put_n(&o,x,2)) goto fail; }
+            for (int n=2; n<=4; n++) if (mkb[n]) { uint32_t x[]={4u<<16|23, mkb[n], tb, (uint32_t)n}; if (!put_n(&o,x,4)) goto fail; }
+            for (uint32_t t=1; t<B; t++) if (zt[t]) { uint32_t x[]={3u<<16|46, t, zt[t]}; if (!put_n(&o,x,3)) goto fail; }
+            if (chi) { float fh=65000.0f, fl=-65000.0f; uint32_t uh, ul; memcpy(&uh,&fh,4); memcpy(&ul,&fl,4); uint32_t xh[]={4u<<16|43,tf32,chi,uh}, xl[]={4u<<16|43,tf32,clo,ul}; if (!put_n(&o,xh,4)||!put_n(&o,xl,4)) goto fail; for (uint32_t t=1; t<B; t++) if (hi[t] && t!=tf32) { uint32_t n=vl[t]; uint32_t vh[7]={((3+n)<<16)|44,t,hi[t],chi,chi,chi,chi}, vl_[7]={((3+n)<<16)|44,t,lo[t],clo,clo,clo,clo}; if (!put_n(&o,vh,3+n)||!put_n(&o,vl_,3+n)) goto fail; } }
+        }
+        int mf = isf_s && op==62 && ln>=3 && in[1]<B && optr[in[1]];
+        int mc = isc_s && op==99 && ln>=4 && in[3]<B && vt[in[3]];
+        if (mf || mc) {
+            uint32_t vty = mf ? pt[rt[in[1]]] : vt[in[3]], vid = mf ? in[2] : in[3];
+            uint32_t n = vty<B && vl[vty] ? vl[vty] : 1, bty = (n>=2&&n<=4) ? bv[n] : tb, nid = nb++, cid = nb++;
+            if (mc && c_max && hi[vty]) {
+                uint32_t bhi = nb++, blo = nb++, v1 = nb++, v2 = nb++;
+                uint32_t gx[] = {
+                    4u<<16|156, bty, nid, vid,
+                    5u<<16|186, bty, bhi, vid, hi[vty],
+                    5u<<16|184, bty, blo, vid, lo[vty],
+                    6u<<16|169, vty, v1, bhi, hi[vty], vid,
+                    6u<<16|169, vty, v2, blo, lo[vty], v1,
+                    6u<<16|169, vty, cid, nid, zt[vty], v2
+                };
+                if (!put_n(&o, gx, 32)) goto fail;
+            } else if (mf || c_inf) {
+                uint32_t iid = nb++, bid = nb++;
+                uint32_t g1[] = {
+                    4u<<16|156, bty, nid, vid,
+                    4u<<16|157, bty, iid, vid,
+                    5u<<16|166, bty, bid, nid, iid
+                };
+                if (!put_n(&o, g1, 13)) goto fail;
+                if (mf && n == 1) {
+                    uint32_t bv_ = obase[in[1]]; uint8_t bc_ = ocomp[in[1]];
+                    if (bv_ && bc_ >= 1 && bc_ <= 3) {
+                        int k = 0; while (k < rb_n && rb_var[k] != bv_) k++;
+                        if (k < rb_n) { uint32_t ob = nb++; uint32_t ox[] = {5u<<16|166, tb, ob, rb_id[k], bid}; if (!put_n(&o, ox, 5)) goto fail; rb_id[k] = ob; }
+                        else if (rb_n < 8) { rb_var[rb_n] = bv_; rb_id[rb_n++] = bid; }
+                    } else if (bv_ && bc_ == 4) {
+                        int k = 0; while (k < rb_n && rb_var[k] != bv_) k++;
+                        if (k < rb_n) { uint32_t ab = nb++; uint32_t ax[] = {5u<<16|166, tb, ab, bid, rb_id[k]}; if (!put_n(&o, ax, 5)) goto fail; bid = ab; }
+                    }
+                }
+                uint32_t g2[] = {6u<<16|169, vty, cid, bid, zt[vty], vid};
+                if (!put_n(&o, g2, 6)) goto fail;
+            } else {
+                uint32_t gx[] = {4u<<16|156, bty, nid, vid, 6u<<16|169, vty, cid, nid, zt[vty], vid};
+                if (!put_n(&o, gx, 10)) goto fail;
+            }
+            if (mf) { if (!put(&o,in[0])||!put(&o,in[1])||!put(&o,cid)||(ln>3&&!put_n(&o,in+3,ln-3))) goto fail; }
+            else { if (!put(&o,in[0])||!put(&o,in[1])||!put(&o,in[2])||!put(&o,cid)||(ln>4&&!put_n(&o,in+4,ln-4))) goto fail; }
+            i += ln; continue;
+        }
+        if (!put_n(&o, in, ln)) goto fail;
+        i += ln;
+    }
+    o.w[3] = nb; *out_nw = o.n; if (sites) *sites = ns;
+    free(isf); free(bi); free(optr); free(vc); free(vl); free(pt); free(bv); free(rt); free(vt); free(zt); free(hi); free(lo); free(isi); free(icv); free(ocomp); free(obase);
+    return o.w;
+fail:
+    free(o.w); free(isf); free(bi); free(optr); free(vc); free(vl); free(pt); free(bv); free(rt); free(vt); free(zt); free(hi); free(lo); free(isi); free(icv); free(ocomp); free(obase);
+    return NULL;
 }

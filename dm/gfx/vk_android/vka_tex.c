@@ -319,7 +319,7 @@ static int same_shape(const vka_img *a, const tex_t *t, const vka_fmt *f, int le
 // written whole (a temporary file renamed over it), so a run that ends while writing leaves the old one. DM_VK_VIEW_LEARN=0: nothing learned or read (views in the image's
 // own format, as before)
 typedef struct { VkFormat a, b; uint32_t w, h; } vlearn;
-enum { NVL = 64 };
+enum { NVL = 512 };
 static vlearn g_vl[NVL]; static int g_nvl, g_vl_loaded; static char g_vl_path[1024]; static pthread_mutex_t g_vlmu = PTHREAD_MUTEX_INITIALIZER;
 enum { VL_PER_IMAGE = VKFL_MAX };   // learned formats one image takes at most (vka_img.fl.x)   // under g_vlmu
 static int vl_bytes(VkFormat v) {   // bytes per texel of an uncompressed colour (kind 0..2) format of the textures (an image's own format or its sRGB view format), else 0
@@ -374,7 +374,7 @@ static int vl_learn(VkFormat a, VkFormat b, uint32_t w, uint32_t h) {   // calle
     int same = 0;
     for (int i = 0; i < g_nvl; i++) { if (g_vl[i].a == a && g_vl[i].b == b && g_vl[i].w == w && g_vl[i].h == h) return 0; same += g_vl[i].a == a && g_vl[i].w == w && g_vl[i].h == h; }
     if (g_nvl == NVL || same >= VL_PER_IMAGE) {
-        static int nr; if (nr++ < 4) VRED("learned view formats: VkFormat %d as a view of VkFormat %d (%ux%u) not learned: %s", b, a, w, h, same >= VL_PER_IMAGE ? "that image format and size has 4 already" : "the table is full (64 pairs)");
+        static int nr; if (nr++ < 4) VRED("learned view formats: VkFormat %d as a view of VkFormat %d (%ux%u) not learned: %s (%d/%d)", b, a, w, h, same >= VL_PER_IMAGE ? "format/size list full" : "table full", same, g_nvl);
         return 0;
     }
     g_vl[g_nvl++] = (vlearn){a, b, w, h};
@@ -549,10 +549,10 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     im->fl = (vkfl){0};
     if (ubwc && f->kind <= 2) { VkFormat x[VKFL_MAX]; pthread_mutex_lock(&g_vlmu); im->fl.nx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE); pthread_mutex_unlock(&g_vlmu); for (int k = 0; k < im->fl.nx; k++) im->fl.x[k] = (uint32_t)x[k]; }   // learned view formats
     if (ubwc) im->fl.alt = (uint32_t)alt; else im->fl.any = f->kind <= 2;
-    if (ubwc && f->kind <= 2 && !compressed(f) && g_nutex_slots) {
-        VkFormat uf = class_twin(f->vk, 1);
-        if (uf && !vkfl_has(&im->fl, (uint32_t)f->vk, (uint32_t)uf) && im->fl.nx < VKFL_MAX)
-            im->fl.x[im->fl.nx++] = (uint32_t)uf;
+    if (ubwc && f->kind <= 2 && !compressed(f)) {
+        VkFormat ex[4] = {class_twin(f->vk, 1), 0, 0, 0}; int ne = 1;
+        if (f->vk == 37 || f->vk == 64 || f->vk == 122 || f->vk == 123) ex[ne++] = VK_FORMAT_R32_UINT;
+        for (int ei = 0; ei < ne; ei++) if (ex[ei] && !vkfl_has(&im->fl, (uint32_t)f->vk, (uint32_t)ex[ei]) && im->fl.nx < VKFL_MAX) im->fl.x[im->fl.nx++] = (uint32_t)ex[ei];
     }
     uint32_t fls[2 + VKFL_MAX]; int nfl = ubwc ? vkfl_entries(&im->fl, (uint32_t)f->vk, fls) : 0;   // (own format first, no UNDEFINED entry)
     VkImageFormatListCreateInfo fli = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = (uint32_t)nfl, .pViewFormats = (const VkFormat *)fls};
@@ -3036,6 +3036,13 @@ static VkFormat class_twin(VkFormat v, int cls) {
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) for (int c = 0; c < 3; c++) if (t[i].f[c] == v) return t[i].f[cls];
     if (v == VK_FORMAT_R16_UNORM || v == VK_FORMAT_R16_SNORM) return cls == 1 ? VK_FORMAT_R16_UINT : cls == 2 ? VK_FORMAT_R16_SINT : VK_FORMAT_UNDEFINED;
     if (v == VK_FORMAT_R16G16_UNORM || v == VK_FORMAT_R16G16_SNORM) return cls == 1 ? VK_FORMAT_R16G16_UINT : cls == 2 ? VK_FORMAT_R16G16_SINT : VK_FORMAT_UNDEFINED;
+    if (v == 64) return cls == 1 ? VK_FORMAT_A2B10G10R10_UINT_PACK32 : 0;
+    if (v == 122 || v == 123) return cls == 1 ? VK_FORMAT_R32_UINT : 0;
+    if (v == 10) return cls == 1 ? 13 : cls == 2 ? 14 : 0;
+    if (v == 17) return cls == 1 ? 20 : cls == 2 ? 21 : 0;
+    if (v == 38 || v == 43) return cls == 1 ? 41 : cls == 2 ? 42 : 0;
+    if (v == 44 || v == 50) return cls == 1 ? 48 : cls == 2 ? 49 : 0;
+    if (v == 91 || v == 92) return cls == 1 ? 95 : cls == 2 ? 96 : 0;
     return VK_FORMAT_UNDEFINED;
 }
 // The Vulkan format texture ID id is viewed in (its texture view's, else its own), UNDEFINED for none. Not its image's: textures of one memory and shape share an image made in

@@ -483,6 +483,31 @@ void vka_rp_end(void) {
     ub_flush();          // inline uniform updates deferred during the pass: copied into placed guest RAM
     R.on = 0; vka_tex_feedback(NULL, NULL, 0);
     vka_crumb(g_cb, CR_PASS_END, (uint64_t)R.area.extent.width << 32 | R.area.extent.height);   // DM_VK_CRUMBS=2
+    if (VKA_ENV("DM_VK_FIX_MIPGEN", 1)) {
+        for (int i = 0; i < R.nci; i++) {
+            vka_img *im = R.cim[i];
+            if (im && im->d.format == 0x3f && im->levels == 7 && im->w == 128 && im->h == 128 && R.clv[i] == 0 &&
+                (im->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) == (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+                static int mg_log;
+                if (mg_log++ < 4) VLOG("fix mipgen: serial %llu %ux%u levels %u layer %u", (unsigned long long)im->serial, im->w, im->h, im->levels, R.cl0[i]);
+                for (uint32_t lv = 1; lv < im->levels; lv++) {
+                    vka_barrier(g_cb);
+                    int32_t sw = (int32_t)(im->w >> (lv - 1)); if (sw < 1) sw = 1;
+                    int32_t sh_ = (int32_t)(im->h >> (lv - 1)); if (sh_ < 1) sh_ = 1;
+                    int32_t dw = (int32_t)(im->w >> lv); if (dw < 1) dw = 1;
+                    int32_t dh = (int32_t)(im->h >> lv); if (dh < 1) dh = 1;
+                    VkImageBlit bl = {
+                        .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv - 1, R.cl0[i], 1},
+                        .srcOffsets = {{0, 0, 0}, {sw, sh_, 1}},
+                        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, R.cl0[i], 1},
+                        .dstOffsets = {{0, 0, 0}, {dw, dh, 1}},
+                    };
+                    vk.vkCmdBlitImage(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
+                }
+                vka_barrier(g_cb);
+            }
+        }
+    }
     if (vka_nan_on()) vka_nan_pass(g_cb, R.cim, R.clv, R.cl0, R.nci);
 }
 static void rt_peek(const char *what, int i, const tex_t *t, const vka_img *im, uint32_t lv, uint32_t l0, uint32_t nl);   // DM_VK_TEX_PEEK
@@ -2606,6 +2631,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
                 VLOG("%s: fragment %016llx input binding %u dim %#x texture ID %d sampler %d: %s; image inited %d gpu_owned %d track %d", tstats ? "tex stats" : "NaN scan", (unsigned long long)sh[1]->key, g_res[i].binding, g_res[i].dim, g_res[i].tid, g_res[i].sid, why, im ? im->inited : -1, im ? im->gpu_owned : -1, im ? im->track : -1); } }
         if (tstats) m = texstats_table(&d->b, sh[1]->key, g_res, n, ims, bs, ts, m, 64);   // DM_VK_TEX_STATS_TABLE: the record table's bindless textures too
         int on = R.on; vka_rp_end(); (void)on;
+        const char *xids = getenv("DM_VK_TEX_STATS_IDS");
+        if (xids) for (const char *q = xids; *q && m < 64;) { char *e; long id = strtol(q, &e, 0); if (e == q) break; if (id > 0) { ims[m] = vka_tex_id_img((int)id, g_cb); bs[m] = 999; ts[m++] = (int)id; } q = *e == ',' ? e + 1 : e; }
         vka_nan_inputs(g_cb, ims, bs, ts, m, tstats);
     }
     if (!rp_begin(rt, has_rt, sc, has_sc, d)) { g_skipped++; return; }
@@ -2921,7 +2948,17 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             vin_bind(d); VBC.valid = 0;
             if (!sets_push(&lay, VK_PIPELINE_BIND_POINT_GRAPHICS, 0)) { g_skipped++; return; }
             ijoin = 0; ib = i_ib; io = i_io; it = i_it;
-        } else if (!vka_addr(di->ibuf, ind ? isz : isz * (uint64_t)(di->count > 0 ? di->count : 1), &ib, &io, NULL) || io % isz) SKIPD(VKS_GUESTMEM, "index buffer at %#llx is not in placed guest RAM: skipped", (unsigned long long)di->ibuf);
+        } else if (!vka_addr(di->ibuf, ind ? isz : isz * (uint64_t)(di->count > 0 ? di->count : 1), &ib, &io, NULL) || io % isz) {
+            uint64_t ibytes = !ind && di->count > 0 ? isz * (uint64_t)di->count : 0;
+            vka_span s = {0}; int copied = 0;
+            extern uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n);
+            if (ibytes && ibytes <= (16u << 20) && vka_scratch(ibytes, 4, &s)) {
+                if (cpu_read(di->ibuf, s.ptr, (size_t)ibytes)) copied = 1;
+                else if (nvn_sparse_copy(NULL, s.ptr, di->ibuf, ibytes) < ibytes) copied = 1;
+            }
+            if (copied) { ib = s.buf; io = s.off; }
+            else SKIPD(VKS_GUESTMEM, "index buffer at %#llx (ind=%d cnt=%d isz=%zu) is not in placed guest RAM: skipped", (unsigned long long)di->ibuf, ind != 0, di->count, isz);
+        }
         ib_bind(ib, io, it);
         if (ind) { VkBuffer b, cb; VkDeviceSize o, co; if (ind_peek(sh, ind, mdi, mdi_n, mdi_st, 1)) { g_skipped++; return; }
                    if (mdi_n) { if (mdi_ranges(ind, mdi, mdi_n, mdi_st, 20, &b, &o, &cb, &co)) vk.vkCmdDrawIndexedIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st); else mdi_cpu(1, ind, mdi, mdi_n, mdi_st); }

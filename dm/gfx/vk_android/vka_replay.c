@@ -142,12 +142,16 @@ static void add_pools(const uint8_t *d, size_t n) {   // the replay's pool list,
     }
 }
 static int rp_vpools_added;
+extern int nvn_sparse_live_addr(const void *pool, uint64_t a);
+extern void nvn_sparse_replay_pool(void *pool_ptr);
+extern void nvn_sparse_replay_map(uint64_t va, uint64_t pa, uint64_t size);
 static void add_vpools(const uint8_t *d, size_t n) {
     void dm_vka_vpool_map(uint64_t va, uint64_t pa, uint64_t size);
     for (size_t o = 0; o + sizeof(cap_vpol) <= n; o += sizeof(cap_vpol)) {
         cap_vpol a; memcpy(&a, d + o, sizeof a);
         if (!dec_addr(NULL, &a.pa, 0, 0) || !a.pa) RFAIL("a virtual pool alias lies in no captured region");
         dm_vka_vpool_map(a.va, a.pa, a.size);
+        nvn_sparse_replay_map(a.va, a.pa, a.size);
         rp_vpools_added++;
     }
 }
@@ -319,10 +323,13 @@ __attribute__((visibility("default"))) int nxhost_replay(int argc, char **argv) 
     for (size_t i = 0; i < rp_nch; i++) {
         cap_chunk *c = &rp_ch[i].c; const uint8_t *d = rp_ch[i].d; if (c->tag != CAP_POBJ) continue;
         for (size_t o = 0; o + sizeof(cap_pobj) <= c->raw; o += sizeof(cap_pobj)) { cap_pobj p; memcpy(&p, d + o, sizeof p);
-            uint64_t m = p.mem, b0 = rp_bad; dec_addr(NULL, &m, 0, 0);
+            uint64_t m = p.mem, b0 = rp_bad; if (p.vmode != 2 || cap_is_addr(m)) dec_addr(NULL, &m, 0, 0);
             if (rp_bad != b0) { printf("pool object #%u: its memory is in no captured region (a finalized pool a stale texture names): replayed without memory\n", p.index); rp_bad = b0; m = 0; }
-            rp_po[p.index] = (pool_t){MAGIC('P', 'O', 'O', 'L'), p.flags, (uint8_t *)(uintptr_t)m, p.size, NULL, p.vmode}; nvn_pool_note(&rp_po[p.index]); }
+            rp_po[p.index] = (pool_t){MAGIC('P', 'O', 'O', 'L'), p.flags, (uint8_t *)(uintptr_t)m, p.size, NULL, p.vmode}; nvn_pool_note(&rp_po[p.index]);
+            if (p.vmode == 2 && m && p.size) nvn_sparse_replay_pool(&rp_po[p.index]); }
     }
+    for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_PADD && rp_ch[i].c.submit <= 1) add_pools(rp_ch[i].d, rp_ch[i].c.raw);
+    for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_VPOL && rp_ch[i].c.submit <= 1) add_vpools(rp_ch[i].d, rp_ch[i].c.raw);
     for (size_t i = 0; i < rp_nch; i++) {
         cap_chunk *c = &rp_ch[i].c; const uint8_t *d = rp_ch[i].d;
         if (c->tag == CAP_TOBJ) for (size_t o = 0; o + 8 + sizeof(tex_t) <= c->raw; o += 8 + sizeof(tex_t)) { uint32_t idx; memcpy(&idx, d + o, 4); memcpy(&rp_to[idx], d + o + 8, sizeof(tex_t)); }
@@ -345,10 +352,8 @@ __attribute__((visibility("default"))) int nxhost_replay(int argc, char **argv) 
     for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_TREG) for (size_t o = 0; o + sizeof(cap_treg) <= rp_ch[i].c.raw; o += sizeof(cap_treg)) {
         cap_treg *e = (cap_treg *)(rp_ch[i].d + o); if (!e->ok) continue;
         uint64_t b0 = rp_bad, m0 = (uint64_t)(uintptr_t)e->t.mem; cap_tex_fields(&e->t, &rp_dec, NULL);
-        if (m0 && !cap_is_addr(m0)) rp_bad++;   // a live address the capture could not place (outside every pool)
+        if (m0 && !cap_is_addr(m0) && !nvn_sparse_live_addr(e->t.pool, m0)) rp_bad++;   // a live address the capture could not place (outside every pool)
         if (rp_bad != b0) { if (ntreg_bad++ < 4) printf("[RED] nxreplay: texture registry entry %d (ser=%llu): its storage is in no captured region: left unregistered\n", e->tid, (unsigned long long)e->t.serial); e->ok = 0; rp_bad = b0; } }
-    for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_PADD && rp_ch[i].c.submit <= 1) add_pools(rp_ch[i].d, rp_ch[i].c.raw);
-    for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_VPOL && rp_ch[i].c.submit <= 1) add_vpools(rp_ch[i].d, rp_ch[i].c.raw);
     if (rp_bad) RFAIL("%llu captured pointers (pools, descriptor pools) name no captured object or region", (unsigned long long)rp_bad);
     if (ntreg_bad) printf("%llu texture registry entries left unregistered (storage in no captured region)\n", (unsigned long long)ntreg_bad);
     check_programs(chain);
