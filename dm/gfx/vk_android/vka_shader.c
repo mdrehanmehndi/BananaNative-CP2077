@@ -455,22 +455,6 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
             static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx: pool integer retype failed (%s)", (unsigned long long)e->key, e2);
         }
     }
-    if (w && e && e->key == 0x432d3dd7aa4da1d7ULL && e->stage == DMSH_VK_STAGE_FS && VKA_ENV("DM_VK_FIX_MV_NAN", 1)) {
-        size_t on = 0; int ns = 0;
-        uint32_t *o = vka_spv_nan_guard_scoped(w, *nb / 4, 1u << 3, 1, 2, &on, &ns);
-        if (o) {
-            free(w); w = o; *nb = on * 4;
-            static _Atomic int n_mv; if (!atomic_exchange(&n_mv, 1)) VLOG("shader 432d3dd7aa4da1d7: scoped NaN/Inf/FP16 guard applied to motion-vector output location 3 (%d store sites; DM_VK_FIX_MV_NAN=0 off)", ns);
-        }
-    }
-    if (w && e && e->key == 0x20524ad71bf01f45ULL && e->stage == DMSH_VK_STAGE_CS && VKA_ENV("DM_VK_FIX_CS_NAN", 1)) {
-        size_t on = 0; int ns = 0;
-        uint32_t *o = vka_spv_nan_guard_scoped(w, *nb / 4, 0, 1, 1, &on, &ns);
-        if (o) {
-            free(w); w = o; *nb = on * 4;
-            static _Atomic int n_cs; if (!atomic_exchange(&n_cs, 1)) VLOG("shader 20524ad71bf01f45: scoped NaN/Inf/FP16 guard applied to float OpImageWrite (%d sites; DM_VK_FIX_CS_NAN=0 off)", ns);
-        }
-    }
     return w;
 }
 static VkShaderModule spv_module_(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn, uint8_t *fcomp) {
@@ -478,6 +462,15 @@ static VkShaderModule spv_module_(const vka_shlib *L, const dmsh_vk_entry *e, co
     if (!w) { *why = err; return VK_NULL_HANDLE; }
     if (fcomp && vka_spv_fout_comps(w, nb / 4, fcomp)) memset(fcomp, 0xf, 8);   // a pixel shader's output components (the colour write mask: vka_draw.c)
     prep_words(e, key, &w, &nb);
+    if (e && e->stage == DMSH_VK_STAGE_CS && VKA_ENV("DM_VK_NAN_GUARD_FLOAT", 1) && !VKA_ENV("DM_VK_NAN_GUARD", 0)) {
+        size_t on = 0; int ns = 0;
+        uint32_t *o = vka_spv_nan_guard_scoped(w, nb / 4, 0, 1, 1, &on, &ns);
+        if (o) {
+            free(w); w = o; nb = on * 4;
+            static _Atomic int n_cs;
+            if (atomic_fetch_add(&n_cs, 1) < 16) VLOG("compute shader %016llx: float NaN/Inf/FP16 guard applied (%d OpImageWrite sites; DM_VK_NAN_GUARD_FLOAT=0 off)", (unsigned long long)key, ns);
+        }
+    }
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nb, .pCode = w};
     VkShaderModule mod = VK_NULL_HANDLE; VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod);
     free(w);
@@ -521,7 +514,7 @@ vka_shader *vka_shader_remap(vka_shader *s, uint64_t map) {
     free(o);
     if (mod && (v = calloc(1, sizeof *v))) {
         *v = *s; memset(v->mods, 0, sizeof v->mods); v->mods[DMSH_VK_MOD_BASE] = mod;
-        v->vin = v->fout = NULL; v->img = NULL; v->tex = NULL; v->gslink = NULL; v->gs_claim = VK_NULL_HANDLE; v->inst_bind = 0;
+        v->vin = v->fout = NULL; v->f_nan = NULL; v->img = NULL; v->tex = NULL; v->gslink = NULL; v->gs_claim = VK_NULL_HANDLE; v->inst_bind = 0;
         v->key = s->key ^ 0x52454d41505f5053ull ^ map * 0x9E3779B97F4A7C15ull;   // ("REMAP_PS"): no library key
         VLOG("pixel shader %016llx for another mesh module: inputs at locations %#x moved, at %#x made (0, 0, 0, 1) (map %016llx)", (unsigned long long)s->key, mv, cs, (unsigned long long)map);
     } else {
@@ -685,6 +678,45 @@ VkShaderModule vka_shader_fout_module(vka_shader *s, uint32_t umask, uint32_t sm
     pthread_mutex_unlock(&g_mu);
     return mod;
 }
+// A fragment module with float outputs matching nan_loc guarded against NaN/Inf and FP16 overflow (never touching UNORM/SNORM/UINT/SINT targets or integer-bitcast stores): made once per (variant, fout_u, fout_s, nan_loc).
+struct vka_nanmod { struct vka_nanmod *next; int variant; uint32_t u, s, loc; VkShaderModule mod; };
+VkShaderModule vka_shader_fs_nan_module(vka_shader *s, int variant, uint32_t fout_u, uint32_t fout_s, uint32_t nan_loc) {
+    if (!nan_loc) return (fout_u | fout_s) ? vka_shader_fout_module(s, fout_u, fout_s) : vka_shader_module(s, variant);
+    pthread_mutex_lock(&g_mu);
+    for (struct vka_nanmod *v = s->f_nan; v; v = v->next)
+        if (v->variant == variant && v->u == fout_u && v->s == fout_s && v->loc == nan_loc) { VkShaderModule m = v->mod; pthread_mutex_unlock(&g_mu); return m; }
+    pthread_mutex_unlock(&g_mu);
+    VkShaderModule mod = VK_NULL_HANDLE; char err[256] = ""; int own = 0, ns = 0;
+    const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, variant);
+    size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
+    if (w) prep_words(s->e, s->key, &w, &nb);
+    size_t on = 0; uint32_t *o = NULL;
+    if (w && (fout_u | fout_s)) { o = vka_spv_fout_retype(w, nb / 4, fout_u, fout_s, &on, err, sizeof err); free(w); w = o; nb = on * 4; o = NULL; }
+    if (w) o = vka_spv_nan_guard_scoped(w, nb / 4, nan_loc, 1, 2, &on, &ns);
+    if (o) {
+        VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
+        VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod);
+        if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } else own = 1;
+    }
+    free(w); free(o);
+    if (mod) {
+        static _Atomic int n;
+        if (atomic_fetch_add(&n, 1) < 24) VLOG("pixel shader %016llx: float NaN/Inf/FP16 guard applied to loc mask %#x (%d sites; DM_VK_NAN_GUARD_FLOAT=0 off)", (unsigned long long)s->key, nan_loc, ns);
+    } else {
+        mod = (fout_u | fout_s) ? vka_shader_fout_module(s, fout_u, fout_s) : vka_shader_module(s, variant);
+    }
+    pthread_mutex_lock(&g_mu);
+    for (struct vka_nanmod *x = s->f_nan; x; x = x->next)
+        if (x->variant == variant && x->u == fout_u && x->s == fout_s && x->loc == nan_loc) {
+            VkShaderModule had = x->mod; pthread_mutex_unlock(&g_mu);
+            if (own && mod != had) vk.vkDestroyShaderModule(V.dev, mod, NULL);
+            return had;
+        }
+    struct vka_nanmod *v = malloc(sizeof *v);
+    if (v) { *v = (struct vka_nanmod){s->f_nan, variant, fout_u, fout_s, nan_loc, mod}; s->f_nan = v; }
+    pthread_mutex_unlock(&g_mu);
+    return mod;
+}
 // A compute module with the float storage images at bindings of umask / smask retyped as uint / int images (vka_spvpatch.c vka_spv_img_retype), for integer textures bound
 // there: made once per pair of masks from the module the pipeline would use (cs_variant, as vka_shader_cs_module). VK_NULL_HANDLE when it cannot be made (logged): the caller
 // keeps the base pipeline, whose bound views read the bits as floats (vka_tex.c class_twin)
@@ -699,6 +731,10 @@ VkShaderModule vka_shader_img_module(vka_shader *s, uint64_t umask, uint64_t sma
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
     if (w) prep_words(s->e, s->key, &w, &nb);
     size_t on = 0; uint32_t *o = w ? vka_spv_img_retype(w, nb / 4, 0, umask, smask, &on, err, sizeof err) : NULL;   // (compute: stage 0's binding range)
+    if (o && VKA_ENV("DM_VK_NAN_GUARD_FLOAT", 1) && !VKA_ENV("DM_VK_NAN_GUARD", 0)) {
+        size_t on2 = 0; int ns2 = 0; uint32_t *o2 = vka_spv_nan_guard_scoped(o, on, 0, 1, 1, &on2, &ns2);
+        if (o2) { free(o); o = o2; on = on2; }
+    }
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
              VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod); if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } }
     free(w); free(o);
@@ -728,7 +764,7 @@ int vka_shader_tex_range(const vka_shader *s) {
 }
 VkShaderModule vka_shader_tex_module(vka_shader *s, const vka_texmod_key *key) {
     vka_texmod_key k; memset(&k, 0, sizeof k); k.variant = key->variant; k.vin_u = key->vin_u; k.vin_s = key->vin_s; k.fout_u = key->fout_u; k.fout_s = key->fout_s;
-    k.frz = key->frz; k.tex_u = key->tex_u; k.tex_s = key->tex_s;
+    k.frz = key->frz; k.tex_u = key->tex_u; k.tex_s = key->tex_s; k.nan_loc = key->nan_loc;
     pthread_mutex_lock(&g_mu);
     for (struct vka_texmod *v = s->tex; v; v = v->next) if (!memcmp(&v->k, &k, sizeof k)) { VkShaderModule m = v->mod; pthread_mutex_unlock(&g_mu); return m; }
     pthread_mutex_unlock(&g_mu);
@@ -742,6 +778,10 @@ VkShaderModule vka_shader_tex_module(vka_shader *s, const vka_texmod_key *key) {
     if (w && (k.fout_u | k.fout_s)) { o = vka_spv_fout_retype(w, nb / 4, k.fout_u, k.fout_s, &on, err, sizeof err); free(w); w = o; nb = on * 4; }
     if (w && k.frz >= 0) { o = vka_spv_spec_freeze(w, nb / 4, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)k.frz, &on); if (o) { free(w); w = o; nb = on * 4; } }
     o = w ? vka_spv_img_retype(w, nb / 4, (uint32_t)vka_shader_tex_range(s) * DMSH_VK_STAGE_BINDINGS, k.tex_u, k.tex_s, &on, err, sizeof err) : NULL;
+    if (o && k.nan_loc) {
+        size_t on2 = 0; int ns2 = 0; uint32_t *o2 = vka_spv_nan_guard_scoped(o, on, k.nan_loc, 1, 2, &on2, &ns2);
+        if (o2) { free(o); o = o2; on = on2; }
+    }
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
              VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod); if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } }
     free(w); free(o);

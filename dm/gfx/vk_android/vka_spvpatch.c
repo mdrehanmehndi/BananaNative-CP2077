@@ -1963,47 +1963,110 @@ fail:
 #undef FAIL
 }
 
+static int nan_is_int_ty(uint32_t t, uint32_t B, const uint8_t *isi, const uint32_t *vc) {
+    return t && t < B && (isi[t] || (vc[t] && vc[t] < B && isi[vc[t]]));
+}
+static int nan_is_flt_ty(uint32_t t, uint32_t B, const uint8_t *isf, const uint32_t *vc) {
+    return t && t < B && (isf[t] || (vc[t] && vc[t] < B && isf[vc[t]]));
+}
+static int nan_is_result_op(uint32_t op, size_t len) {
+    if (len < 3 || no_result(op)) return 0;
+    return op != 0 && op != 2 && op != 3 && op != 4 && op != 5 && op != 6 && op != 7 && op != 54 && op != 56
+        && op != 71 && op != 72 && op != 220 && op != 221 && op != OpDecorateId && op != OpDecorateString && op != OpMemberDecorateString;
+}
 static uint32_t *nan_guard_impl(const uint32_t *w, size_t nw, int allow_f, int allow_c, uint32_t loc_mask, int c_inf, int c_max, size_t *out_nw, int *sites) {
     if (sites) *sites = 0;
     if (nw < 5 || w[0] != 0x07230203) return NULL;
     uint32_t B = w[3], nb = B, tb = 0, tf32 = 0, chi = 0, clo = 0, mkb[5] = {0};
     uint8_t *isf = calloc(B,1), *bi = calloc(B,1), *has_loc = calloc(B,1), *optr = calloc(B,1), *isi = calloc(B,1), *icv = calloc(B,1), *ocomp = calloc(B,1);
-    uint32_t *vc = calloc(B,4), *vl = calloc(B,4), *loc = calloc(B,4), *pt = calloc(B,4), *bv = calloc(5,4), *rt = calloc(B,4), *vt = calloc(B,4), *obase = calloc(B,4), *zt = NULL, *hi = NULL, *lo = NULL;
+    uint8_t *img_f = calloc(B,1), *fn_var = calloc(B,1), *real_int = calloc(B,1), *fn_real_int = calloc(B,1), *func_real_int = calloc(B,1), *func_ret_p = calloc(B,1), *pbits = calloc(B,1), *bc_taint = calloc(B,1);
+    uint32_t *vc = calloc(B,4), *vl = calloc(B,4), *loc = calloc(B,4), *pt = calloc(B,4), *bv = calloc(5,4), *rt = calloc(B,4), *vt = calloc(B,4), *obase = calloc(B,4), *fn_base = calloc(B,4), *zt = NULL, *hi = NULL, *lo = NULL;
     vec_t o = {0}; size_t ffn = nw; int isf_s = 0, isc_s = 0, ns = 0;
-    if (!isf||!bi||!has_loc||!optr||!isi||!icv||!ocomp||!vc||!vl||!loc||!pt||!bv||!rt||!vt||!obase) goto fail;
+    if (!isf||!bi||!has_loc||!optr||!isi||!icv||!ocomp||!img_f||!fn_var||!real_int||!fn_real_int||!func_real_int||!func_ret_p||!pbits||!bc_taint||!vc||!vl||!loc||!pt||!bv||!rt||!vt||!obase||!fn_base) goto fail;
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i]&0xffff, ln = w[i]>>16; if (!ln || i+ln > nw) break;
         if (op==15 && ln>=3) { if (w[i+1]==4 && allow_f) isf_s=1; else if (w[i+1]==5 && allow_c) isc_s=1; }
         else if (op==71 && ln>=4 && w[i+1]<B) { if (w[i+2]==11) bi[w[i+1]]=1; else if (w[i+2]==DecLocation) { has_loc[w[i+1]]=1; loc[w[i+1]]=w[i+3]; } }
         else if (op==20 && ln>=2 && !tb) tb=w[i+1];
-        else if (op==21 && ln>=4 && w[i+1]<B && w[i+2]==32) isi[w[i+1]]=1;
+        else if (op==21 && ln>=4 && w[i+1]<B) isi[w[i+1]]=1;
         else if (op==43 && ln==4 && w[i+1]<B && isi[w[i+1]] && w[i+2]<B && w[i+3]<=3) icv[w[i+2]]=(uint8_t)(w[i+3]+1);
         else if (op==22 && ln>=3 && w[i+1]<B) { isf[w[i+1]]=1; if (w[i+2]==32 && !tf32) tf32=w[i+1]; }
         else if (op==23 && ln>=4 && w[i+1]<B) { vc[w[i+1]]=w[i+2]; vl[w[i+1]]=w[i+3]; if (w[i+2]==tb && w[i+3]>=2 && w[i+3]<=4 && !bv[w[i+3]]) bv[w[i+3]]=w[i+1]; }
+        else if (op==25 && ln>=3 && w[i+1]<B && w[i+2]<B && isf[w[i+2]]) img_f[w[i+1]]=1;
         else if (op==32 && ln>=4 && w[i+1]<B && w[i+2]==3) pt[w[i+1]]=w[i+3];
         else if ((op==59 && ln>=4 && w[i+2]<B && w[i+3]==3 && !bi[w[i+2]] && (!loc_mask || (has_loc[w[i+2]] && loc[w[i+2]]<32 && ((loc_mask>>loc[w[i+2]])&1u)))) || ((op==65||op==66) && ln>=4 && w[i+2]<B && w[i+3]<B && optr[w[i+3]])) {
             uint32_t pty=w[i+1], vty=pty<B?pt[pty]:0, cty=vty<B&&vc[vty]?vc[vty]:vty;
             if (cty && cty<B && isf[cty]) { optr[w[i+2]]=1; rt[w[i+2]]=pty; obase[w[i+2]] = (op==59) ? w[i+2] : (obase[w[i+3]] ? obase[w[i+3]] : w[i+3]); if ((op==65||op==66) && ln==5 && w[i+4]<B && icv[w[i+4]]) ocomp[w[i+2]]=icv[w[i+4]]; }
-        } else if (isf_s && op==62 && ln>=3 && w[i+1]<B && optr[w[i+1]]) ns++;
+        }
+        if (op==59 && ln>=4 && w[i+2]<B && w[i+3]==7) fn_var[w[i+2]]=1;
+        if ((op==65||op==66) && ln>=4 && w[i+2]<B && w[i+3]<B && (fn_var[w[i+3]]||fn_base[w[i+3]])) fn_base[w[i+2]] = fn_var[w[i+3]] ? w[i+3] : fn_base[w[i+3]];
         if (op==54 && ffn==nw) ffn=i;
         if (ln>=3 && w[i+1]<B && w[i+2]<B) {
-            int ic = (ffn==nw) && (op==1||op==43||op==44||op==46||op==50||op==51||op==52);
-            if (ic || (ffn!=nw && op!=54)) { uint32_t vty=w[i+1], cty=vc[vty]?vc[vty]:vty; if (cty && cty<B && isf[cty]) vt[w[i+2]]=vty; }
+            int ic = (ffn==nw) && (op==1||op==41||op==42||op==43||op==44||op==46||op==48||op==49||op==50||op==51||op==52||op==59);
+            if (ic || (ffn!=nw && nan_is_result_op(op, ln))) vt[w[i+2]] = w[i+1];
         }
-        if (isc_s && ffn!=nw && op==99 && ln>=4 && w[i+3]<B && vt[w[i+3]]) ns++;
         i += ln;
     }
-    if ((!isf_s && !isc_s) || !ns || ffn==nw) goto fail;
+    if ((!isf_s && !isc_s) || ffn==nw) goto fail;
+    // Propagate genuine integer-bit provenance and trace OpBitcast(float <- int) through composites and Function variables
+    for (int pass = 0; pass < 4; pass++) {
+        int chg = 0; uint32_t cur_fn = 0; uint8_t p_idx = 0;
+        for (size_t i = ffn; i < nw;) {
+            uint32_t op = w[i]&0xffff, ln = w[i]>>16; if (!ln || i+ln > nw) break;
+            if (op == 54 && ln >= 3 && w[i+2] < B) { cur_fn = w[i+2]; p_idx = 0; }
+            else if (op == 55 && ln >= 3 && w[i+2] < B) { if (p_idx < 8) pbits[w[i+2]] |= (uint8_t)(1u << p_idx); p_idx++; }
+            else if (op == 62 && ln >= 3 && w[i+1] < B && w[i+2] < B) {
+                uint32_t fv = fn_var[w[i+1]] ? w[i+1] : fn_base[w[i+1]];
+                if (fv && (real_int[w[i+2]] || bc_taint[w[i+2]]) && !fn_real_int[fv]) { fn_real_int[fv] = 1; chg = 1; }
+                if (fv && pbits[w[i+2]] && (pbits[fv] & pbits[w[i+2]]) != pbits[w[i+2]]) { pbits[fv] |= pbits[w[i+2]]; chg = 1; }
+            } else if (op == 254 && ln >= 2 && w[i+1] < B && cur_fn) {
+                if (real_int[w[i+1]] && !func_real_int[cur_fn]) { func_real_int[cur_fn] = 1; chg = 1; }
+                if ((func_ret_p[cur_fn] & pbits[w[i+1]]) != pbits[w[i+1]]) { func_ret_p[cur_fn] |= pbits[w[i+1]]; chg = 1; }
+            } else if (nan_is_result_op(op, ln) && w[i+2] < B) {
+                uint32_t rty = w[i+1], rid = w[i+2];
+                if (nan_is_int_ty(rty, B, isi, vc)) {
+                    uint8_t ri = 0, pb = 0;
+                    if (op == OpBitcast && ln >= 4 && w[i+3] < B) { if (nan_is_int_ty(vt[w[i+3]], B, isi, vc)) { ri = real_int[w[i+3]]; pb = pbits[w[i+3]]; } }
+                    else if (op == 61 && ln >= 4 && w[i+3] < B) { uint32_t fv = fn_var[w[i+3]] ? w[i+3] : fn_base[w[i+3]]; if (fv) { ri = fn_real_int[fv]; pb = pbits[fv]; } else ri = 1; }
+                    else if (op == 245) { for (size_t k = 3; k + 1 < ln; k += 2) if (w[i+k] < B) { ri |= real_int[w[i+k]]; pb |= pbits[w[i+k]]; } }
+                    else if (op == 169 && ln >= 6) { if (w[i+4] < B) { ri |= real_int[w[i+4]]; pb |= pbits[w[i+4]]; } if (w[i+5] < B) { ri |= real_int[w[i+5]]; pb |= pbits[w[i+5]]; } }
+                    else if (op == 83 && ln >= 4 && w[i+3] < B) { ri = real_int[w[i+3]]; pb = pbits[w[i+3]]; }
+                    else if (op == 79 && ln >= 5) { if (w[i+3] < B) { ri |= real_int[w[i+3]]; pb |= pbits[w[i+3]]; } if (w[i+4] < B) { ri |= real_int[w[i+4]]; pb |= pbits[w[i+4]]; } }
+                    else if ((op == 80 || op == 81 || op == 82) && ln >= 4) { size_t ke = (op == 81) ? 4 : (op == 82) ? 5 : ln; for (size_t k = 3; k < ke && k < ln; k++) if (w[i+k] < B) { ri |= real_int[w[i+k]]; pb |= pbits[w[i+k]]; } }
+                    else if (op == 57 && ln >= 4 && w[i+3] < B) { ri = func_real_int[w[i+3]]; for (size_t k = 4; k < ln && k - 4 < 8; k++) if ((func_ret_p[w[i+3]] >> (k - 4) & 1) && w[i+k] < B) { ri |= real_int[w[i+k]]; pb |= pbits[w[i+k]]; } }
+                    else if ((op == 345 || op == 346 || op == 347 || op == 337 || op == 338) && ln >= 5 && w[i+4] < B) { ri = real_int[w[i+4]]; pb = pbits[w[i+4]]; }
+                    else ri = 1;
+                    if (ri && !real_int[rid]) { real_int[rid] = 1; chg = 1; }
+                    if ((pbits[rid] & pb) != pb) { pbits[rid] |= pb; chg = 1; }
+                } else if (nan_is_flt_ty(rty, B, isf, vc)) {
+                    uint8_t bt = 0;
+                    if (op == OpBitcast && ln >= 4 && w[i+3] < B) { bt = bc_taint[w[i+3]] | (nan_is_int_ty(vt[w[i+3]], B, isi, vc) ? real_int[w[i+3]] : 0); }
+                    else if (op == 80) { for (size_t k = 3; k < ln; k++) if (w[i+k] < B) bt |= bc_taint[w[i+k]]; }
+                    else if (op == 79 && ln >= 5) { if (w[i+3] < B) bt |= bc_taint[w[i+3]]; if (w[i+4] < B) bt |= bc_taint[w[i+4]]; }
+                    else if (op == 82 && ln >= 5) { if (w[i+3] < B) bt |= bc_taint[w[i+3]]; if (w[i+4] < B) bt |= bc_taint[w[i+4]]; }
+                    else if (op == 81 && ln >= 4 && w[i+3] < B) { bt = bc_taint[w[i+3]]; }
+                    else if (op == 61 && ln >= 4 && w[i+3] < B) { uint32_t fv = fn_var[w[i+3]] ? w[i+3] : fn_base[w[i+3]]; if (fv) bt = fn_real_int[fv]; }
+                    else if (op == 169 && ln >= 6) { if (w[i+4] < B) bt |= bc_taint[w[i+4]]; if (w[i+5] < B) bt |= bc_taint[w[i+5]]; }
+                    else if (op == 245) { for (size_t k = 3; k + 1 < ln; k += 2) if (w[i+k] < B) bt |= bc_taint[w[i+k]]; }
+                    else if (op == 83 && ln >= 4 && w[i+3] < B) { bt = bc_taint[w[i+3]]; }
+                    if (bt && !bc_taint[rid]) { bc_taint[rid] = 1; chg = 1; }
+                }
+            }
+            i += ln;
+        }
+        if (!chg) break;
+    }
     uint32_t mkb0 = tb ? 0 : nb++; if (!tb) tb = mkb0;
     if (!(zt = calloc(B,4)) || !(hi = calloc(B,4)) || !(lo = calloc(B,4))) goto fail;
     for (size_t i = ffn; i < nw;) {
         uint32_t op = w[i]&0xffff, ln = w[i]>>16, vty = 0; int want_max = 0; if (!ln || i+ln > nw) break;
-        if (isf_s && op==62 && ln>=3 && w[i+1]<B && optr[w[i+1]]) { vty = pt[rt[w[i+1]]]; want_max = c_max >= 2; }
-        else if (isc_s && op==99 && ln>=4 && w[i+3]<B && vt[w[i+3]]) { vty = vt[w[i+3]]; want_max = c_max >= 1; }
+        if (isf_s && op==62 && ln>=3 && w[i+1]<B && optr[w[i+1]] && w[i+2]<B && !bc_taint[w[i+2]]) { vty = pt[rt[w[i+1]]]; want_max = c_max >= 2; ns++; }
+        else if (isc_s && op==99 && ln>=4 && w[i+1]<B && vt[w[i+1]]<B && img_f[vt[w[i+1]]] && w[i+3]<B && nan_is_flt_ty(vt[w[i+3]], B, isf, vc) && !bc_taint[w[i+3]]) { vty = vt[w[i+3]]; want_max = c_max >= 1; ns++; }
         if (want_max && vty && vty<B && tf32 && (vty==tf32 || vc[vty]==tf32)) { if (!chi) { chi=nb++; clo=nb++; } if (vty==tf32) { hi[vty]=chi; lo[vty]=clo; } else if (!hi[vty]) { hi[vty]=nb++; lo[vty]=nb++; } }
         if (vty && vty<B) { uint32_t n=vl[vty]?vl[vty]:1; if (n>=2&&n<=4&&!bv[n]) mkb[n]=bv[n]=nb++; if (!zt[vty]) zt[vty]=nb++; }
         i += ln;
     }
+    if (!ns) goto fail;
     if (!put_n(&o, w, 5)) goto fail;
     uint32_t rb_var[8], rb_id[8]; int rb_n = 0;
     for (size_t i = 5; i < nw;) {
@@ -2015,8 +2078,8 @@ static uint32_t *nan_guard_impl(const uint32_t *w, size_t nw, int allow_f, int a
             for (uint32_t t=1; t<B; t++) if (zt[t]) { uint32_t x[]={3u<<16|46, t, zt[t]}; if (!put_n(&o,x,3)) goto fail; }
             if (chi) { float fh=65000.0f, fl=-65000.0f; uint32_t uh, ul; memcpy(&uh,&fh,4); memcpy(&ul,&fl,4); uint32_t xh[]={4u<<16|43,tf32,chi,uh}, xl[]={4u<<16|43,tf32,clo,ul}; if (!put_n(&o,xh,4)||!put_n(&o,xl,4)) goto fail; for (uint32_t t=1; t<B; t++) if (hi[t] && t!=tf32) { uint32_t n=vl[t]; uint32_t vh[7]={((3+n)<<16)|44,t,hi[t],chi,chi,chi,chi}, vl_[7]={((3+n)<<16)|44,t,lo[t],clo,clo,clo,clo}; if (!put_n(&o,vh,3+n)||!put_n(&o,vl_,3+n)) goto fail; } }
         }
-        int mf = isf_s && op==62 && ln>=3 && in[1]<B && optr[in[1]];
-        int mc = isc_s && op==99 && ln>=4 && in[3]<B && vt[in[3]];
+        int mf = isf_s && op==62 && ln>=3 && in[1]<B && optr[in[1]] && in[2]<B && !bc_taint[in[2]];
+        int mc = isc_s && op==99 && ln>=4 && in[1]<B && vt[in[1]]<B && img_f[vt[in[1]]] && in[3]<B && nan_is_flt_ty(vt[in[3]], B, isf, vc) && !bc_taint[in[3]];
         if (mf || mc) {
             uint32_t vty = mf ? pt[rt[in[1]]] : vt[in[3]], vid = mf ? in[2] : in[3];
             uint32_t n = vty<B && vl[vty] ? vl[vty] : 1, bty = (n>=2&&n<=4) ? bv[n] : tb, nid = nb++, cid = nb++;
@@ -2072,9 +2135,11 @@ static uint32_t *nan_guard_impl(const uint32_t *w, size_t nw, int allow_f, int a
     }
     o.w[3] = nb; *out_nw = o.n; if (sites) *sites = ns;
     free(isf); free(bi); free(has_loc); free(optr); free(vc); free(vl); free(loc); free(pt); free(bv); free(rt); free(vt); free(zt); free(hi); free(lo); free(isi); free(icv); free(ocomp); free(obase);
+    free(img_f); free(fn_var); free(real_int); free(fn_real_int); free(func_real_int); free(func_ret_p); free(pbits); free(bc_taint); free(fn_base);
     return o.w;
 fail:
     free(o.w); free(isf); free(bi); free(has_loc); free(optr); free(vc); free(vl); free(loc); free(pt); free(bv); free(rt); free(vt); free(zt); free(hi); free(lo); free(isi); free(icv); free(ocomp); free(obase);
+    free(img_f); free(fn_var); free(real_int); free(fn_real_int); free(func_real_int); free(func_ret_p); free(pbits); free(bc_taint); free(fn_base);
     return NULL;
 }
 uint32_t *vka_spv_nan_guard(const uint32_t *w, size_t nw, size_t *out_nw, int *sites) {

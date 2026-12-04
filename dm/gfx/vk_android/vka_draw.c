@@ -490,7 +490,7 @@ void vka_rp_end(void) {
             vka_img *im = R.cim[i];
             int hit = 0;
             if (mg >= 2) {
-                hit = im && im->f.kind == 0 && im->f.bw == 1 && im->levels > 1 && im->d.target != NVN_TEXTURE_TARGET_3D &&
+                hit = im && vka_vkfmt_is_float(im->f.vk) && im->f.bw == 1 && im->levels > 1 && im->d.target != NVN_TEXTURE_TARGET_3D &&
                       R.clv[i] < im->levels;
             } else {
                 hit = im && im->d.format == 0x3f && im->levels == 7 && im->w == 128 && im->h == 128 && R.clv[i] == 0;
@@ -3540,19 +3540,32 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     }
     if (fix_a8) {
         struct { vka_img *im; uint64_t mask; } done[16]; int ndone = 0;
-        for (int pass_b = 0; pass_b < 2 && !ndone; pass_b++) {
+        for (int pass_b = 0; pass_b < 2; pass_b++) {
             uint32_t want_b = pass_b == 0 ? 5 : 3;
             for (int i = 0; i < g_wk.n[5]; i++) {
                 const vka_res *xr = &g_wk.r[5][i];
+                if (xr->what == VKA_R_IMG && xr->tid && pass_b == 0) {
+                    uint32_t l0 = 0, nl = 0; vka_img *im = vka_tex_id_img_range(xr->tid, g_cb, &l0, &nl);
+                    if (!im || !vka_vkfmt_is_float(im->f.vk) || im->f.bw != 1 || im->d.target == NVN_TEXTURE_TARGET_3D || im->levels <= 1) continue;
+                    if ((im->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) continue;
+                    uint32_t cnt = (!dp->ind && dp->z > 0 && (uint32_t)dp->z < nl) ? (uint32_t)dp->z : nl;
+                    int idx = 0; while (idx < ndone && done[idx].im != im) idx++;
+                    if (idx == ndone) { if (ndone == 16) continue; done[ndone].im = im; done[ndone].mask = 0; ndone++; }
+                    for (uint32_t k = 0; k < cnt && l0 + k < 64 && l0 + k < im->layers; k++) {
+                        uint32_t ly = l0 + k; if (done[idx].mask & (1ull << ly)) continue; done[idx].mask |= 1ull << ly;
+                        vka_regen_mips(im, g_cb, ly);
+                    }
+                    continue;
+                }
                 if (xr->what != VKA_R_BUF || xr->binding != want_b) continue;
-                uint32_t words[64]; int nw = xr->size && xr->size < sizeof words ? (int)(xr->size / 4) : 64;
+                uint32_t words[128]; int nw = xr->size && xr->size < sizeof words ? (int)(xr->size / 4) : 128;
                 if (!cpu_read(xr->addr, words, (size_t)nw * 4)) continue;
                 for (int w = 0; w < nw; w++) {
                     int tid = (int)(words[w] & 0xFFFFFu);
                     if (!tid) continue;
                     uint32_t l0 = 0, nl = 0;
                     vka_img *im = vka_tex_id_img_range(tid, g_cb, &l0, &nl);
-                    if (!im || im->f.kind != 0 || im->f.bw != 1 || im->d.target == NVN_TEXTURE_TARGET_3D || im->levels <= 1) continue;
+                    if (!im || !vka_vkfmt_is_float(im->f.vk) || im->f.bw != 1 || im->d.target == NVN_TEXTURE_TARGET_3D || im->levels <= 1) continue;
                     if ((im->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) continue;
                     uint32_t cnt = (!dp->ind && dp->z > 0 && (uint32_t)dp->z < nl) ? (uint32_t)dp->z : nl;
                     int idx = 0; while (idx < ndone && done[idx].im != im) idx++;
@@ -3561,8 +3574,13 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
                         uint32_t ly = l0 + k;
                         if (done[idx].mask & (1ull << ly)) continue;
                         done[idx].mask |= 1ull << ly;
-                        static int a8_log;
-                        if (a8_log++ < 8) VLOG("fix mipgen (post-a8e82d36642ad95a): serial %llu %ux%u levels %u layer %u", (unsigned long long)im->serial, im->w, im->h, im->levels, ly);
+                        static uint64_t a8_seen[32]; static int n_a8_seen;
+                        int fresh = 1;
+                        for (int s_ = 0; s_ < n_a8_seen; s_++) if (a8_seen[s_] == im->serial) { fresh = 0; break; }
+                        if (fresh && n_a8_seen < 32) {
+                            a8_seen[n_a8_seen++] = im->serial;
+                            VLOG("fix mipgen (post-a8e82d36642ad95a): serial %llu %ux%u levels %u layer %u..+%u (bind %u)", (unsigned long long)im->serial, im->w, im->h, im->levels, ly, cnt, want_b);
+                        }
                         vka_regen_mips(im, g_cb, ly);
                     }
                 }
