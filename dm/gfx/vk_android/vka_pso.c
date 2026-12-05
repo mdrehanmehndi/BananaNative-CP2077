@@ -346,7 +346,7 @@ void vka_pso_waits(uint64_t *save_ns, uint64_t *pw_wait_ns) { if (save_ns) *save
 // ---------- Graphics pipelines ----------
 // The map's value: the pipeline (VK_NULL_HANDLE = failed, its draws skipped), whether it is a fast-linked one, and whether a thread is still making it (busy: the frame path
 // waits for that thread instead of making it a second time). p and linked change in place when the optimized pipeline replaces the linked one
-typedef struct gval { VkPipeline p; uint8_t linked, busy, pw; pid_t tid; } gval;   // pw, tid: a prewarm thread is making it (busy), that thread (busy_wait)
+typedef struct gval { VkPipeline p, p_clean; uint8_t linked, busy, pw, clean_q; pid_t tid; } gval;   // pw, tid: a prewarm thread is making it (busy), that thread (busy_wait)
 typedef struct { vka_shader *sh[VKA_NSTAGE]; VkPipelineLayout layout; vka_gkey k; } gkey_full;   // (sh[5], compute, stays NULL)
 static kmap g_gfx = {.klen = sizeof(gkey_full)};
 static pthread_cond_t g_busy_cv = PTHREAD_COND_INITIALIZER;
@@ -387,9 +387,10 @@ static uint32_t ffloat_mask(const vka_gkey *k) {
     return m ? (m | fp16) : 0;
 }
 // 0 = a stage's module is missing (logged by vka_shader_module)
-static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k) {
+static int pstate_fill_ex(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k, int clean_pfb, int *clean_diff) {
     memset(P, 0, sizeof *P);
     memcpy(P->sh, sh, sizeof P->sh);
+    if (clean_diff) *clean_diff = 0;
     // Stages: vertex, tess control, tess evaluation, geometry, fragment; the GL depth constant on the last of the first four. A mesh pipeline (NVN2 task and mesh programs,
     // nvnCommandBufferDrawMeshTasks): task (optional), mesh, fragment, the GL depth constant on the mesh stage; it has no vertex input or input assembly state
     static const int ovtx[5] = {0, 3, 4, 2, 1}, omesh[5] = {6, 7, 1, -1, -1};
@@ -428,8 +429,13 @@ static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_la
             else VRED_ONCE("%016llx: a stage module with its textures retyped was not made: its integer texture views are read as floats", (unsigned long long)s->key);
         }
         // A pixel module that reports its pool reads was given early depth tests where they give the late ones' result; alpha to coverage, or its alpha test on, takes the
-        // twin without them (vka_shader.c "Texture pool reads")
-        if (fs) mod = vka_shader_pfb_pick(mod, k->a2c, k->alpha_func);
+        // twin without them (vka_shader.c "Texture pool reads"); steady-state clean_pfb takes the unpatched module for native HW Early-Z/LRZ
+        if (fs) {
+            VkShaderModule pfb_m = vka_shader_pfb_pick(mod, k->a2c, k->alpha_func);
+            VkShaderModule cln_m = vka_shader_pfb_clean(mod);
+            if (clean_diff && cln_m != pfb_m) *clean_diff = 1;
+            mod = clean_pfb ? cln_m : pfb_m;
+        }
         uint32_t n = P->ns++;
         P->ss[n] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = (VkShaderStageFlagBits)stage_bit(s->e->stage), .module = mod, .pName = "main",
                                                     .pSpecializationInfo = frz ? NULL : gl ? &P->spec : fs && P->afunc && (s->e->flags & DMSH_VK_F_ALPHA_TEST) ? &P->aspec : NULL};
@@ -482,6 +488,7 @@ static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_la
     P->set0 = lay->set0;
     return 1;
 }
+static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k) { return pstate_fill_ex(P, sh, lay, k, 0, NULL); }
 static const char *stage_name(VkShaderStageFlagBits b) { return b == VK_SHADER_STAGE_VERTEX_BIT ? "vertex" : b == VK_SHADER_STAGE_FRAGMENT_BIT ? "fragment" : b == VK_SHADER_STAGE_GEOMETRY_BIT ? "geometry"
                                                               : b == VK_SHADER_STAGE_TASK_BIT_EXT ? "task" : b == VK_SHADER_STAGE_MESH_BIT_EXT ? "mesh" : "tessellation"; }
 // Pipelines being made now (whole pipelines, any thread): the watchdog's dump names them (vka_pso_wait_dump), so a stop inside the driver's compiler says which shaders
@@ -962,7 +969,7 @@ static uint64_t gate_hold(int tok, uint64_t key) {
 }
 
 // The background thread that makes the optimized pipelines, one after another, oldest first; each takes its linked pipeline's place in its map entry
-typedef struct opt_job { struct opt_job *next; gval *g; vka_shader *sh[VKA_NSTAGE]; vka_layout lay; vka_gkey k; } opt_job;
+typedef struct opt_job { struct opt_job *next; gval *g; vka_shader *sh[VKA_NSTAGE]; vka_layout lay; vka_gkey k; uint8_t is_clean; } opt_job;
 static opt_job *g_opt_head, **g_opt_tail = &g_opt_head; static pthread_mutex_t g_opt_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_opt_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_opt_waiting;
 static void *opt_main(void *a) {
@@ -980,30 +987,39 @@ static void *opt_main(void *a) {
         const vka_shader *pre = j->sh[7] ? j->sh[7] : j->sh[0];
         uint64_t key = pre ? pre->key : (j->sh[1] ? j->sh[1]->key : 0);
         int left = unf_has(key);   // its compile did not finish in an earlier run (unf_load): the linked pipeline stays
+        pstate *P = left ? NULL : malloc(sizeof *P);
+        int diff = 0, filled = P && pstate_fill_ex(P, j->sh, &j->lay, &j->k, j->is_clean, &diff);
+        if (j->is_clean && (!filled || !diff)) {
+            pthread_mutex_lock(&g_mu); g_opt_waiting--; pthread_mutex_unlock(&g_mu);
+            free(P); free(j); continue;
+        }
         int tok = left ? -1 : gate_enter(0, gate_heavy(pre, j->sh[1]));   // speculative: its linked pipeline draws meanwhile
         if (!left) gate_hold(tok, key);
-        pstate *P = left ? NULL : malloc(sizeof *P);
-        if (P) spec_begin(key);
-        VkPipeline p = P && pstate_fill(P, j->sh, &j->lay, &j->k) ? full_pipeline(P, j->sh, " in the background") : VK_NULL_HANDLE;
-        if (P) spec_end(key);
+        if (!left) spec_begin(key);
+        VkPipeline p = filled ? full_pipeline(P, j->sh, j->is_clean ? " in the background (Early-Z clean)" : " in the background") : VK_NULL_HANDLE;
+        if (!left) spec_end(key);
         if (!left) gate_leave(tok);
         pthread_mutex_lock(&g_mu);
-        if (p) { __atomic_store_n(&j->g->p, p, __ATOMIC_RELEASE); __atomic_store_n(&j->g->linked, 0, __ATOMIC_RELEASE); g_nopt++; }   // a failure keeps the linked pipeline (logged)
+        if (p) {
+            if (j->is_clean) __atomic_store_n(&j->g->p_clean, p, __ATOMIC_RELEASE);
+            else { __atomic_store_n(&j->g->p, p, __ATOMIC_RELEASE); __atomic_store_n(&j->g->linked, 0, __ATOMIC_RELEASE); g_nopt++; }
+        }   // a failure keeps the existing pipeline (logged)
         g_opt_waiting--;
         pthread_mutex_unlock(&g_mu);
         free(P); free(j);
     }
     return NULL;
 }
-static void opt_queue(gval *g, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k) {
+static void opt_queue_ex(gval *g, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k, int is_clean) {
     static int ok;
     opt_job *j = malloc(sizeof *j); if (!j) return;
-    j->next = NULL; j->g = g; memcpy(j->sh, sh, sizeof j->sh); j->lay = *lay; j->k = *k;
+    j->next = NULL; j->g = g; memcpy(j->sh, sh, sizeof j->sh); j->lay = *lay; j->k = *k; j->is_clean = (uint8_t)(is_clean != 0);
     if (!ok) { pthread_t th; static _Atomic int tried; if (!atomic_exchange(&tried, 1)) { ok = !vka_compiler_thread(&th, opt_main, NULL); if (ok) pthread_detach(th); else VRED("pipeline optimizer thread not started: linked pipelines stay"); } }
     if (!ok) { free(j); return; }
     pthread_mutex_lock(&g_mu); g_opt_waiting++; pthread_mutex_unlock(&g_mu);
     pthread_mutex_lock(&g_opt_mu); *g_opt_tail = j; g_opt_tail = &j->next; pthread_cond_signal(&g_opt_cv); pthread_mutex_unlock(&g_opt_mu);
 }
+static void opt_queue(gval *g, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k) { opt_queue_ex(g, sh, lay, k, 0); }
 void vka_gpl_line(char *out, size_t n) {
     pthread_mutex_lock(&g_mu);
     if (n) snprintf(out, n, "libraries %llu vertex input / %llu pre-rasterization / %llu fragment shader / %llu fragment output / %llu combined, %.0f ms; %llu linked (%.1f ms), %llu optimized in the background, %llu waiting; "
@@ -1525,13 +1541,30 @@ static void gfx_build(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], con
     if (linked) opt_queue(g, sh, lay, k);
 }
 _Thread_local int vka_pso_wait;   // set by the pipeline calls of a draw or dispatch: the NULL they return is a pipeline still being made on the asynchronous threads (not a refusal), vka.h
+static int fs_uses_pool(const vka_shader *fs) {
+    if (!fs || !fs->e || !fs->b) return 0;
+    for (unsigned i = 0; i < fs->e->bind_count; i++)
+        if (fs->b[i].kind == DMSH_VK_KIND_TEX_POOL || fs->b[i].kind == DMSH_VK_KIND_IMG_POOL) return 1;
+    return 0;
+}
 static inline VkPipeline gval_use(gval *g) {
     vka_pso_wait = 0;
     if (!g) return VK_NULL_HANDLE;
+    if (vka_tex_pfb_steady()) {
+        VkPipeline pc = __atomic_load_n(&g->p_clean, __ATOMIC_ACQUIRE);
+        if (pc) return pc;
+    }
     if (__atomic_load_n(&g->linked, __ATOMIC_ACQUIRE)) atomic_fetch_add_explicit(&g_hy_draws, 1, memory_order_relaxed);
     VkPipeline p = __atomic_load_n(&g->p, __ATOMIC_ACQUIRE);
     if (!p && __atomic_load_n(&g->busy, __ATOMIC_ACQUIRE)) { atomic_fetch_add_explicit(&g_as_skips, 1, memory_order_relaxed); vka_pso_wait = 1; }
     return p;
+}
+static inline VkPipeline gval_use_gfx(gval *g, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k) {
+    if (g && sh[1] && VKA_ENV("DM_VK_POOL_FB_OPT", 1) && !__atomic_load_n(&g->clean_q, __ATOMIC_RELAXED)
+        && !__atomic_load_n(&g->busy, __ATOMIC_RELAXED) && __atomic_load_n(&g->p, __ATOMIC_RELAXED)) {
+        if (!__atomic_exchange_n(&g->clean_q, 1, __ATOMIC_RELAXED) && fs_uses_pool(sh[1])) opt_queue_ex(g, sh, lay, k, 1);
+    }
+    return gval_use(g);
 }
 VkPipeline vka_gfx_pipeline(vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k) {
     static gkey_full fk, last; static gval *last_g;
@@ -1540,11 +1573,11 @@ VkPipeline vka_gfx_pipeline(vka_shader *const sh[VKA_NSTAGE], const vka_layout *
     size_t len = k->vin_static ? sizeof fk : offsetof(gkey_full, k.va);
     memset(&fk, 0, len);   // (the rest stays zero: vin_static is the device's, the same for every key)
     memcpy(fk.sh, sh, sizeof fk.sh); fk.layout = lay->layout; memcpy(&fk.k, k, len - offsetof(gkey_full, k));
-    if (last_g && !memcmp(&fk, &last, len)) return gval_use(last_g);
+    if (last_g && !memcmp(&fk, &last, len)) return gval_use_gfx(last_g, sh, lay, k);
     int made;
     gval *g = gfx_obtain(&fk, fnv(&fk, len, 1469598103934665603ull), len, sh, lay, k, 0, &made);
     memcpy(&last, &fk, len); last_g = g;
-    return gval_use(g);
+    return gval_use_gfx(g, sh, lay, k);
 }
 
 // ---------- Compute pipelines ----------

@@ -256,9 +256,25 @@ int vka_static(VkDeviceSize n, VkDeviceSize align, vka_span *out) {
 // coverage, or the alpha test on when its discard is the module's only one (vka_shader_pfb_pick, vka_pso.c). A module the rewrite refuses is used as it is: its pool
 // reads report nothing (counted, logged)
 static PFN_vkCreateShaderModule g_csm_next; static PFN_vkDestroyShaderModule g_dsm_next;
-typedef struct { VkShaderModule early, late; int kind; } pfb_twin;
+typedef struct { VkShaderModule early, late, clean; int kind; } pfb_twin;
 static pfb_twin *g_tw; static size_t g_ntw, g_twcap; static pthread_mutex_t g_twmu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_pfb_mods, g_pfb_sites, g_pfb_early, g_pfb_blind;
+static int spv_is_fragment(const uint32_t *w, size_t nw) {
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) break;
+        if (op == 15 /*OpEntryPoint*/ && len >= 3) return w[i + 1] == 4 /*Fragment*/;
+        if (op == 54 /*OpFunction*/) break;
+        i += len;
+    }
+    return 0;
+}
+static void tw_put(VkShaderModule early, VkShaderModule late, VkShaderModule clean, int kind) {
+    pthread_mutex_lock(&g_twmu);
+    if (g_ntw == g_twcap) { size_t nc = g_twcap ? 2 * g_twcap : 256; pfb_twin *n = realloc(g_tw, nc * sizeof *n); if (n) { g_tw = n; g_twcap = nc; } }
+    if (g_ntw < g_twcap) g_tw[g_ntw++] = (pfb_twin){early, late, clean, kind};
+    pthread_mutex_unlock(&g_twmu);
+}
 static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m) {
     unsigned fl = vka_tex_pfb_flags();
     const uint32_t *code = ci ? ci->pCode : NULL; size_t nw = ci ? ci->codeSize / 4 : 0;
@@ -275,26 +291,28 @@ static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *c
     VkShaderModuleCreateInfo c2 = *ci; c2.codeSize = on * 4; c2.pCode = o;
     VkResult r = g_csm_next(d, &c2, a, m);
     free(o);
-    if (r) return r;
+    if (r) { free(ng); return r; }
     uint64_t nm = atomic_fetch_add(&g_pfb_mods, 1) + 1; atomic_fetch_add(&g_pfb_sites, (uint64_t)sites);
+    VkShaderModule lm = VK_NULL_HANDLE, cm = VK_NULL_HANDLE;
     if (kind) {   // the twin without EarlyFragmentTests
         atomic_fetch_add(&g_pfb_early, 1);
-        size_t ln = 0; int ls = 0, lk = 0; uint32_t *l = vka_spv_pool_fb(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)VKA_PFB_EARLY,
+        size_t ln = 0; int ls = 0, lk = 0; uint32_t *l = vka_spv_pool_fb(code, nw, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)VKA_PFB_EARLY,
                                                             DMSH_VK_SPEC_ALPHA_FUNC, &ln, &ls, &lk, err, sizeof err);
-        VkShaderModule lm = VK_NULL_HANDLE;
         if (l) { c2.codeSize = ln * 4; c2.pCode = l; if (g_csm_next(d, &c2, a, &lm)) lm = VK_NULL_HANDLE; free(l); }
-        pthread_mutex_lock(&g_twmu);
-        if (lm && g_ntw == g_twcap) { size_t nc = g_twcap ? 2 * g_twcap : 256; pfb_twin *n = realloc(g_tw, nc * sizeof *n); if (n) { g_tw = n; g_twcap = nc; } }
-        if (lm && g_ntw < g_twcap) { g_tw[g_ntw++] = (pfb_twin){*m, lm, kind}; lm = VK_NULL_HANDLE; }
-        pthread_mutex_unlock(&g_twmu);
-        if (lm || !l) {   // no twin: the module without the mode serves every pipeline (late tests: correct, slower)
-            if (lm) g_dsm_next(d, lm, a);
+        if (!lm || !l) {   // no twin: the module without the mode serves every pipeline (late tests: correct, slower)
+            if (lm) { g_dsm_next(d, lm, a); lm = VK_NULL_HANDLE; }
             g_dsm_next(d, *m, a); *m = VK_NULL_HANDLE;
             uint32_t *w2 = vka_spv_pool_fb(code, nw, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)VKA_PFB_EARLY, DMSH_VK_SPEC_ALPHA_FUNC, &ln, &ls, &lk, err, sizeof err);
-            if (!w2) { if (ng) { c2.codeSize = nw * 4; c2.pCode = code; r = g_csm_next(d, &c2, a, m); free(ng); return r; } return g_csm_next(d, ci, a, m); }
+            if (!w2) { c2.codeSize = nw * 4; c2.pCode = code; r = g_csm_next(d, &c2, a, m); free(ng); return r; }
             c2.codeSize = ln * 4; c2.pCode = w2; r = g_csm_next(d, &c2, a, m); free(w2);
+            if (r) { free(ng); return r; }
         }
     }
+    if (VKA_ENV("DM_VK_POOL_FB_OPT", 1) && spv_is_fragment(code, nw)) {
+        VkShaderModuleCreateInfo cc = *ci; cc.codeSize = nw * 4; cc.pCode = code;
+        if (g_csm_next(d, &cc, a, &cm)) cm = VK_NULL_HANDLE;
+    }
+    if (lm || cm) tw_put(*m, lm, cm, lm ? kind : 0);
     free(ng);
     if (nm == 1 || !(nm & (nm - 1)))
         VLOG("texture pool reads: %llu modules report the pool IDs they read (%llu reads given the code, %llu pixel modules with early depth tests and a twin without, %llu refused; DM_VK_POOL_FB=0 off)",
@@ -302,11 +320,12 @@ static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *c
     return r;
 }
 static void VKAPI_CALL dsm_pfb(VkDevice d, VkShaderModule m, const VkAllocationCallbacks *a) {
-    VkShaderModule late = VK_NULL_HANDLE;
+    VkShaderModule late = VK_NULL_HANDLE, clean = VK_NULL_HANDLE;
     if (m) { pthread_mutex_lock(&g_twmu);
-             for (size_t i = 0; i < g_ntw; i++) if (g_tw[i].early == m) { late = g_tw[i].late; g_tw[i] = g_tw[--g_ntw]; break; }
+             for (size_t i = 0; i < g_ntw; i++) if (g_tw[i].early == m) { late = g_tw[i].late; clean = g_tw[i].clean; g_tw[i] = g_tw[--g_ntw]; break; }
              pthread_mutex_unlock(&g_twmu); }
     if (late) g_dsm_next(d, late, a);
+    if (clean) g_dsm_next(d, clean, a);
     g_dsm_next(d, m, a);
 }
 void vka_shader_pfb_hook(void) {
@@ -319,6 +338,22 @@ VkShaderModule vka_shader_pfb_pick(VkShaderModule m, int a2c, int alpha_func) {
     VkShaderModule r = m;
     pthread_mutex_lock(&g_twmu);
     for (size_t i = 0; i < g_ntw; i++) if (g_tw[i].early == m) { if (a2c || (g_tw[i].kind == 2 && alpha_func)) r = g_tw[i].late; break; }
+    pthread_mutex_unlock(&g_twmu);
+    return r;
+}
+VkShaderModule vka_shader_pfb_clean(VkShaderModule m) {
+    if (!m) return m;
+    VkShaderModule r = m;
+    pthread_mutex_lock(&g_twmu);
+    for (size_t i = 0; i < g_ntw; i++) if (g_tw[i].early == m || g_tw[i].late == m) { if (g_tw[i].clean) r = g_tw[i].clean; break; }
+    pthread_mutex_unlock(&g_twmu);
+    return r;
+}
+int vka_shader_pfb_has_clean(VkShaderModule m) {
+    if (!m) return 0;
+    int r = 0;
+    pthread_mutex_lock(&g_twmu);
+    for (size_t i = 0; i < g_ntw; i++) if (g_tw[i].early == m || g_tw[i].late == m) { r = g_tw[i].clean != VK_NULL_HANDLE; break; }
     pthread_mutex_unlock(&g_twmu);
     return r;
 }
