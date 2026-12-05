@@ -605,7 +605,12 @@ final class Prefs {
     /** The folded row opened again (GameSettings: a tap on "Shaders: built while playing") */
     static void undismissShaderUpdate(Context c, String titleId) { put(c, gameKey("shader_update_dismissed", titleId), null); }
 
-    static String gameEnv(Context c, String titleId) { return of(c).getString(gameKey("env", titleId), ""); }
+    private static final String CP2077_DEFAULT_ENV = "DM_VK_DLSS=3\nDM_VK_SHUFFLE_LDS=0\nDM_VK_IMG_LIMIT_MB=1536\nDM_VK_IMG_NO_PRESSURE_EVICT=1\nDM_VK_FIX_MIPGEN=1\nDM_VK_NAN_GUARD=0\nDM_VK_NAN_GUARD_FLOAT=1\nDM_VK_NAN_TRAP=0\nDM_VK_FOG_PROBE=0\nDM_VK_WORKER=0\nDM_VK_GWRITE_OPT=1\nDM_VK_POOL_FB_OPT=1\nDM_VK_PFB_CLEAN_PSO=0\nDM_VK_LAZY_STORAGE=0\nDM_VK_MIP_STRIP=0\nDM_VK_SUBMIT_COALESCE=0\nDM_VK_BAR_KEEP=0\nDM_VK_BAR_NARROW=0\nDM_VK_DISPATCH_ORDER=0";
+    static String gameEnv(Context c, String titleId) {
+        String k = gameKey("env", titleId);
+        if (of(c).contains(k)) return of(c).getString(k, "");
+        return "0400DDB020648000".equalsIgnoreCase(titleId) ? CP2077_DEFAULT_ENV : "";
+    }
 
     /**
      * Game settings › Shaders while playing (on by default; the game page's shaders row and its Advanced section; Settings › Advanced links DM_VK_LAYER here): off gives
@@ -623,7 +628,13 @@ final class Prefs {
     /** The one-time explanation at the first start of a game that builds its shaders as it plays (MainActivity.launch) was shown */
     static boolean layerExplained(Context c, String titleId) { return of(c).getBoolean(gameKey("layer_explained", titleId), false); }
     static void markLayerExplained(Context c, String titleId) { of(c).edit().putBoolean(gameKey("layer_explained", titleId), true).commit(); }
-    static void gameEnv(Context c, String titleId, String text) { put(c, gameKey("env", titleId), text == null || text.trim().isEmpty() ? null : text.trim()); }
+    static void gameEnv(Context c, String titleId, String text) {
+        String k = gameKey("env", titleId);
+        if (text == null || text.trim().isEmpty()) {
+            if ("0400DDB020648000".equalsIgnoreCase(titleId)) of(c).edit().putString(k, "").apply();
+            else put(c, k, null);
+        } else { put(c, k, text.trim()); }
+    }
 
     private static void put(Context c, String key, String v) {
         if (v == null) of(c).edit().remove(key).commit();
