@@ -1181,6 +1181,7 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
     uint32_t t_u32 = 0, t_bool = 0, p_uni_u32 = 0, model = UINT32_MAX;
     const uint32_t scb = w[1] >= 0x10300 ? SCStorageBuffer : SCUniform, blk = w[1] >= 0x10300 ? 2u : DecBufferBlock;   // (1.3 on: StorageBuffer and Block; before: Uniform and BufferBlock)
     int vtx = 0, kill = 0, mem_writes = 0, has_early = 0, depth_mode = 0, nsites = 0, aspec = 0, has_img = 0;
+    const int img_split = (flags & VKA_PFB_IMG_SPLIT) != 0;
     size_t first_fn = nw, first_annot = nw, last_ep = nw;
     for (size_t i = 5; i < nw;) {   // what the rewrite needs: types, the pool's variables, the sites, and whether a pixel shader's tests can run early
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
@@ -1199,7 +1200,7 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
             psc[w[i + 1]] = w[i + 2] + 1;
             if (op == OpTypePointer && len >= 4 && w[i + 2] == scb && w[i + 3] && w[i + 3] == t_u32 && !p_uni_u32) p_uni_u32 = w[i + 1];
         }
-        else if (op == OpVariable && len >= 4 && w[i + 2] < bound) { rt[w[i + 2]] = w[i + 1]; vsc[w[i + 2]] = w[i + 3] + 1; if (dset[w[i + 2]] == set && (dbind[w[i + 2]] == tex_binding || dbind[w[i + 2]] == 2)) { pool[w[i + 2]] = dbind[w[i + 2]] == 2 ? 2 : 1; if (pool[w[i + 2]] == 2) has_img = 1; } }
+        else if (op == OpVariable && len >= 4 && w[i + 2] < bound) { rt[w[i + 2]] = w[i + 1]; vsc[w[i + 2]] = w[i + 3] + 1; if (dset[w[i + 2]] == set && (dbind[w[i + 2]] == tex_binding || dbind[w[i + 2]] == 2)) { pool[w[i + 2]] = (img_split && dbind[w[i + 2]] == 2) ? 2 : 1; if (pool[w[i + 2]] == 2) has_img = 1; } }
         else if ((op == OpConstant || op == OpSpecConstant || op == OpConstantNull || op == OpUndef) && len >= 3 && w[i + 2] < bound) rt[w[i + 2]] = w[i + 1];
         if (is_annot(op) && first_annot == nw) first_annot = i;
         if (op == OpFunction && first_fn == nw) first_fn = i;

@@ -1603,10 +1603,10 @@ static int soft_want(const tex_t *t, const vka_fmt *f, int mode) {   // caller h
                     (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0};
     return f->kind < 3 && vksoft_candidate(&c) && !vksoft_has(&g_soft_hard, (uint64_t)(uintptr_t)t->mem) && soft_on();
 }
-// Large 2D single-layer read-only BC1-BC7 mip-0 stripping (DM_VK_MIP_STRIP, default 2048 px): drops mip 0 at VkImage creation and uploads from guest mip 1 to relieve
+// Large 2D single-layer read-only BC1-BC7 mip-0 stripping (DM_VK_MIP_STRIP, default 0): drops mip 0 at VkImage creation and uploads from guest mip 1 to relieve
 // zRAM/image memory while keeping 3D/cube/array/sparse/render-target/storage/mutable/non-BC images untouched. Caller holds g_tmu
 static int mip_strip_want(const tex_t *t, const vka_fmt *f, int mode) {
-    int thr = VKA_ENV("DM_VK_MIP_STRIP", 2048);
+    int thr = VKA_ENV("DM_VK_MIP_STRIP", 0);
     if (thr <= 0 || (mode != ST_TRACK && mode != ST_FILL) || !t->mem) return 0;
     const nvn_texdesc *d = &t->d;
     if (d->target != NVN_TEXTURE_TARGET_2D || d->samples > 1) return 0;
@@ -1623,7 +1623,7 @@ static int mip_strip_want(const tex_t *t, const vka_fmt *f, int mode) {
 static void soft_line(char *b, size_t n) {   // caller holds g_tmu
     snprintf(b, n, "soft textures: %llu now without their finest level, %.1f MiB left out (%llu made, %llu whole); mip-0 stripped BCn (DM_VK_MIP_STRIP=%d): %llu live, %.1f MiB saved (%llu made, %llu hardened)",
              (unsigned long long)g_soft_n, g_soft_bytes / 1048576.0, (unsigned long long)g_soft_made, (unsigned long long)g_soft_whole,
-             VKA_ENV("DM_VK_MIP_STRIP", 2048), (unsigned long long)g_mstrip_n, g_mstrip_bytes / 1048576.0, (unsigned long long)g_mstrip_made, (unsigned long long)g_mstrip_whole);
+             VKA_ENV("DM_VK_MIP_STRIP", 0), (unsigned long long)g_mstrip_n, g_mstrip_bytes / 1048576.0, (unsigned long long)g_mstrip_made, (unsigned long long)g_mstrip_whole);
 }
 static void soft_note(vka_img *im, const tex_t *t) {   // a new soft image (caller holds g_tmu)
     if (!im->base) return;   // (img_create_ starts it at 0 when it could not; DM_VK_TEX_SOFT_LEVELS may start it at 2 or 3)
@@ -2592,7 +2592,7 @@ static VkImageView g_null_view;
 // (a vertex-pipeline module also vertexPipelineStoresAndAtomics, else it reports nothing). Idea and bitmap layout after Anka Native's texture-use feedback (MIT, copyright 2026
 // seedds and 2026 EddizEge), which needs a library built with it; here no library change
 enum { PFB_BYTES = 1 << 17, PFB_RING = 8, PFB_WANT = 1, PFB_NULL = 2, PFB_MADE = 4, PFB_IMG_WANT = 8 };
-static _Atomic int g_pfb = -1;   // -1 not decided; 0 off; 1 on (the bitmap and the ring made)
+static _Atomic int g_pfb = -1, g_pfb_split;   // -1 not decided; 0 off; 1 on (the bitmap and the ring made)
 static vka_span g_pfb_map, g_pfb_ring;
 static VkDescriptorSetLayout g_pfb_dsl; static VkDescriptorPool g_pfb_dpool; static VkDescriptorSet g_pfb_set;   // the bitmap's set (made in bindless_init)
 static struct { uint64_t fence; uint32_t n; int busy; uint8_t cleared; } g_pfb_r[PFB_RING];   // (under g_tmu)
@@ -2619,9 +2619,12 @@ static int pfb_avail(void) {
     if (v) {
         VkDeviceSize al = V.sb_align > 256 ? V.sb_align : 256;
         uint8_t *st = calloc(1u << 20, 1);
-        if (!st || !vka_static(2 * PFB_BYTES, al, &g_pfb_map) || !vka_static((VkDeviceSize)2 * PFB_BYTES * PFB_RING, al, &g_pfb_ring)) { free(st); VRED("texture pool reads: no memory for the bitmap: not reported"); v = 0; }
+        int split = lazy_storage_on();
+        size_t stride = split ? 2u * PFB_BYTES : (size_t)PFB_BYTES;
+        if (!st || !vka_static(stride, al, &g_pfb_map) || !vka_static((VkDeviceSize)stride * PFB_RING, al, &g_pfb_ring)) { free(st); VRED("texture pool reads: no memory for the bitmap: not reported"); v = 0; }
         else {
-            memset(g_pfb_map.ptr, 0, 2 * PFB_BYTES); memset(g_pfb_ring.ptr, 0, (size_t)2 * PFB_BYTES * PFB_RING); g_pfb_st = st;
+            atomic_store_explicit(&g_pfb_split, split, memory_order_release);
+            memset(g_pfb_map.ptr, 0, stride); memset(g_pfb_ring.ptr, 0, stride * PFB_RING); g_pfb_st = st;
             // The bitmap's set (set VKA_POOL_FB_SET of every pipeline layout), written once: made here, at device init, before any module or pipeline layout
             VkDescriptorSetLayoutBinding fb = {VKA_POOL_FB_BINDING, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL};
             VkDescriptorSetLayoutCreateInfo fli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &fb};
@@ -2633,7 +2636,7 @@ static int pfb_avail(void) {
                 ((fai.descriptorPool = g_pfb_dpool), (r = vk.vkAllocateDescriptorSets(V.dev, &fai, &g_pfb_set)))) {
                 VRED("texture pool reads: the bitmap's descriptor set: %d; pool reads are not reported", r); g_pfb_set = VK_NULL_HANDLE; v = 0;
             } else {
-                VkDescriptorBufferInfo bi = {g_pfb_map.buf, g_pfb_map.off, 2 * PFB_BYTES};
+                VkDescriptorBufferInfo bi = {g_pfb_map.buf, g_pfb_map.off, stride};
                 VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_pfb_set, .dstBinding = VKA_POOL_FB_BINDING, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi};
                 vk.vkUpdateDescriptorSets(V.dev, 1, &w, 0, NULL);
             }
@@ -2646,7 +2649,7 @@ static int pfb_avail(void) {
 }
 unsigned vka_tex_pfb_flags(void) {
     if (!pfb_avail()) return 0;
-    return (V.vstores ? VKA_PFB_VTX_STORES : 0u) | (VKA_ENV("DM_VK_POOL_FB_EARLY", 1) ? VKA_PFB_EARLY : 0u);
+    return (V.vstores ? VKA_PFB_VTX_STORES : 0u) | (VKA_ENV("DM_VK_POOL_FB_EARLY", 1) ? VKA_PFB_EARLY : 0u) | (atomic_load_explicit(&g_pfb_split, memory_order_acquire) ? VKA_PFB_IMG_SPLIT : 0u);
 }
 void vka_tex_pfb_draw(void) { if (atomic_load_explicit(&g_pfb, memory_order_relaxed) > 0) atomic_store_explicit(&g_pfb_any, 1, memory_order_relaxed); }
 int vka_tex_pfb_steady(void) { return atomic_load_explicit(&g_pfb_steady, memory_order_acquire); }
@@ -2662,19 +2665,25 @@ void vka_tex_pfb_commit(VkCommandBuffer cb, uint64_t fence) {
     if (do_clear) g_pfb_last_clr_frame = fr;
     g_pfb_r[k].fence = fence; g_pfb_r[k].n = n; g_pfb_r[k].busy = 1; g_pfb_r[k].cleared = (uint8_t)do_clear;
     pthread_mutex_unlock(&g_tmu);
+    int split = atomic_load_explicit(&g_pfb_split, memory_order_acquire);
     VkMemoryBarrier b0 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
     vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b0, 0, NULL, 0, NULL);
-    VkBufferCopy c[2] = {
-        {g_pfb_map.off, g_pfb_ring.off + (VkDeviceSize)k * 2 * PFB_BYTES, n},
-        {g_pfb_map.off + PFB_BYTES, g_pfb_ring.off + (VkDeviceSize)k * 2 * PFB_BYTES + PFB_BYTES, n},
-    };
-    vk.vkCmdCopyBuffer(cb, g_pfb_map.buf, g_pfb_ring.buf, 2, c);
+    if (split) {
+        VkBufferCopy c[2] = {
+            {g_pfb_map.off, g_pfb_ring.off + (VkDeviceSize)k * 2 * PFB_BYTES, n},
+            {g_pfb_map.off + PFB_BYTES, g_pfb_ring.off + (VkDeviceSize)k * 2 * PFB_BYTES + PFB_BYTES, n},
+        };
+        vk.vkCmdCopyBuffer(cb, g_pfb_map.buf, g_pfb_ring.buf, 2, c);
+    } else {
+        VkBufferCopy c = {g_pfb_map.off, g_pfb_ring.off + (VkDeviceSize)k * PFB_BYTES, n};
+        vk.vkCmdCopyBuffer(cb, g_pfb_map.buf, g_pfb_ring.buf, 1, &c);
+    }
     if (do_clear) {
         // The fill writes what the copy reads (a write-after-read hazard): without this barrier Vulkan lets the two transfers run in any order (a spec fix; Qualcomm's driver
         // reading no IDs has another cause, docs/reference/rendering.md "Texture pool reads report nothing on Qualcomm's driver")
         VkMemoryBarrier bm = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
         vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &bm, 0, NULL, 0, NULL);
-        vk.vkCmdFillBuffer(cb, g_pfb_map.buf, g_pfb_map.off, 2 * PFB_BYTES, 0);
+        vk.vkCmdFillBuffer(cb, g_pfb_map.buf, g_pfb_map.off, split ? 2 * PFB_BYTES : PFB_BYTES, 0);
     }
     VkMemoryBarrier b1 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT};
     vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b1, 0, NULL, 0, NULL);
@@ -2722,20 +2731,24 @@ static void pfb_consume_locked(void) {
     int order[PFB_RING], nord = 0;
     for (int k = 0; k < PFB_RING; k++) if (g_pfb_r[k].busy && g_pfb_r[k].fence <= done) order[nord++] = k;
     for (int i = 1; i < nord; i++) { int k = order[i], j = i - 1; while (j >= 0 && g_pfb_r[order[j]].fence > g_pfb_r[k].fence) { order[j + 1] = order[j]; j--; } order[j + 1] = k; }
+    int split = atomic_load_explicit(&g_pfb_split, memory_order_acquire);
+    size_t stride = split ? 2u * PFB_BYTES : (size_t)PFB_BYTES;
     for (int oi = 0; oi < nord; oi++) {
         int k = order[oi];
-        const uint32_t *wd = (const uint32_t *)(g_pfb_ring.ptr + (size_t)k * 2 * PFB_BYTES);
-        const uint32_t *wi = (const uint32_t *)(g_pfb_ring.ptr + (size_t)k * 2 * PFB_BYTES + PFB_BYTES);
+        const uint32_t *wd = (const uint32_t *)(g_pfb_ring.ptr + (size_t)k * stride);
+        const uint32_t *wi = split ? (const uint32_t *)(g_pfb_ring.ptr + (size_t)k * stride + PFB_BYTES) : NULL;
         int clr = !opt || g_pfb_r[k].cleared;
         for (uint32_t i = 0, nw = g_pfb_r[k].n / 4; i < nw; i++) {
             uint32_t bits = clr ? wd[i] : (wd[i] & ~g_pfb_seen[i]);
             if (opt) g_pfb_seen[i] |= wd[i];
             for (uint32_t x = bits; x; x &= x - 1) pfb_hit((int)(i * 32 + (uint32_t)__builtin_ctz(x)), frame, fence);
-            uint32_t ibits = clr ? wi[i] : (wi[i] & ~g_pfb_img_seen[i]);
-            if (opt) g_pfb_img_seen[i] |= wi[i];
-            for (uint32_t x = ibits; x; x &= x - 1) pfb_hit_img((int)(i * 32 + (uint32_t)__builtin_ctz(x)), frame, fence);
+            if (wi) {
+                uint32_t ibits = clr ? wi[i] : (wi[i] & ~g_pfb_img_seen[i]);
+                if (opt) g_pfb_img_seen[i] |= wi[i];
+                for (uint32_t x = ibits; x; x &= x - 1) pfb_hit_img((int)(i * 32 + (uint32_t)__builtin_ctz(x)), frame, fence);
+            }
         }
-        if (opt && clr) { memset(g_pfb_seen, 0, sizeof g_pfb_seen); memset(g_pfb_img_seen, 0, sizeof g_pfb_img_seen); }
+        if (opt && clr) { memset(g_pfb_seen, 0, sizeof g_pfb_seen); if (split) memset(g_pfb_img_seen, 0, sizeof g_pfb_img_seen); }
         g_pfb_r[k].busy = 0; g_pfb_nrb++;
     }
     if (g_pfb_nrb >= g_pfb_logged + 1800 || (g_pfb_nrb && !g_pfb_logged)) {
@@ -3044,13 +3057,13 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     int vka_nvn2(void);
     int ounce = vka_nvn2();
     int ounce_target = ounce && !e->img && (e->t.d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY));
+    int lazy = lazy_storage_on();
     int want = g_pfb_st && (g_pfb_st[id] & PFB_WANT);
-    int img_want = e->img || (g_pfb_st && (g_pfb_st[id] & PFB_IMG_WANT));
+    int img_want = e->img || (lazy && g_pfb_st && (g_pfb_st[id] & PFB_IMG_WANT));
     int eager = want || img_want || ounce_target || VKA_ENV("DM_VK_EAGER_TEX", 0);
     if (want) g_pfb_st[id] &= (uint8_t)~PFB_WANT;
-    if (g_pfb_st && (g_pfb_st[id] & PFB_IMG_WANT)) g_pfb_st[id] &= (uint8_t)~PFB_IMG_WANT;
-    if (img_want && VKA_ENV("DM_VK_IMG_UPGRADE", 1)) e->t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
-    int lazy = lazy_storage_on();
+    if (lazy && g_pfb_st && (g_pfb_st[id] & PFB_IMG_WANT)) g_pfb_st[id] &= (uint8_t)~PFB_IMG_WANT;
+    if (lazy && img_want && !e->img && VKA_ENV("DM_VK_IMG_UPGRADE", 1)) e->t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
     vka_img *im = NULL;
     if (eager) {
         pthread_mutex_unlock(&g_tmu);
@@ -3078,7 +3091,7 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     uint64_t ser = view != g_null_view && im ? im->serial : 0;
     if (!dead && ounce && !e->img && g_nimg_slots && id >= (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT))
         VRED_ONCE("ounce image ID %d beyond img_pool table (%u)", id, g_nimg_slots);
-    VkImageView iv = (!dead && ounce && !e->img && g_nimg_slots && id > 0 && id < (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT)
+    VkImageView iv = (lazy && !dead && ounce && !e->img && g_nimg_slots && id > 0 && id < (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT)
                       && !im->m.z && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples == 1 && (feats(view_fmt(e, im).vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
                      ? view_of(e, im, -1, 1, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     VkImageView uv = (!dead && !e->img && g_nutex_slots && id < (int)g_nutex_slots) ? utex_view(e, im, view) : VK_NULL_HANDLE;
@@ -3089,7 +3102,7 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     }
     uint64_t im_ser = im ? im->serial : 0;
     im_unhold_locked(im);
-    if (im && (e->img || (ounce_target && iv))) { pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }
+    if (im && (e->img || (lazy && ounce_target && iv))) { pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }
     uint32_t b0 = e->img ? 2 : 0;
     if (view && slot_put_locked((int)b0, id, view, ser, 2)) {
         ii[nw] = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
@@ -3334,7 +3347,7 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     if (g_set && vw && !force && id > 0 && id < (int)(e0.img ? g_nimg_slots : g_ntex_slots)) sv = bind_view ? vw : treg_dead(id, &e0) ? VK_NULL_HANDLE : view_of(&e0, im, -1, e0.img ? 1 : 0, VK_FORMAT_UNDEFINED);
     VkImageView uv = (!e0.img && sv && g_nutex_slots && id < (int)g_nutex_slots) ? utex_view(&e0, im, sv) : VK_NULL_HANDLE;
     int vka_nvn2(void);
-    VkImageView iv = (!e0.img && vka_nvn2() && g_nimg_slots && id > 0 && id < (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT)
+    VkImageView iv = (lazy_storage_on() && !e0.img && vka_nvn2() && g_nimg_slots && id > 0 && id < (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT)
                       && !im->m.z && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples == 1 && (feats(view_fmt(&e0, im).vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
                      ? view_of(&e0, im, -1, 1, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     pthread_mutex_lock(&g_tmu);

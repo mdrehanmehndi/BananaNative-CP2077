@@ -22,7 +22,7 @@ typedef struct { uint64_t serial; p_set_rt rt; int has_rt; p_scissor sc; int has
 static qstate S;
 enum { NQS = 8 };
 static qstate g_qs[NQS]; static int g_nqs;
-enum { NSLOT = 32 };
+enum { NSLOT = 8 };
 enum { NCHUNK = 32 };
 static struct { VkCommandBuffer cb; uint64_t fence; VkCommandBuffer x[NCHUNK]; VkFence vf; int vf_on; } g_slot[NSLOT];   // vf: set when its commit had no timeline signal (vf_on)   // x: the command buffers a submission goes on in once it hands its first part to the queue (chunk)
 static unsigned g_slot_i;
@@ -573,7 +573,7 @@ void vka_exec_hang_parts(void) {
 }
 // What each recent submission held, by fence, for the [RED] lines of a GPU hang (vka_dev.c hang_declare): every submission from the first one not done (fence) on, with
 // how long before the hang it was handed to the queue (a device loss leaves the timeline unreadable: fence is then the first after the last one published done)
-enum { NHREC = 32 };
+enum { NHREC = 16 };
 static struct { uint64_t fence, frame, queue, draws, ops, skipped, t_ns, sub_ns; } g_hrec[NHREC];
 static uint64_t g_sub_draws0, g_sub_ops0, g_sub_skip0, g_sub_t0;
 void vka_exec_hang_report(uint64_t fence) {
@@ -879,11 +879,11 @@ static pop *carry_take(uint64_t fence, uint64_t signal, pop *ops, int *n) {
     if (*n) memcpy(all + m, ops, (size_t)*n * sizeof *all);
     free(ops); *n = tot; return all;
 }
-// Mid-frame submission coalescing (DM_VK_SUBMIT_COALESCE, default 1): batch consecutive independent non-blocking VkCommandBuffers into one vkQueueSubmit.
-enum { COAL_MAX = 24 };
+// Mid-frame submission coalescing (DM_VK_SUBMIT_COALESCE, default 0): batch consecutive independent non-blocking VkCommandBuffers into one vkQueueSubmit.
+enum { COAL_MAX = 6 };
 typedef struct {
     VkCommandBuffer cb;
-    uint64_t fence, signal;
+    uint64_t fence, signal, queue;
     pop *ops;
     int n, segq;
     unsigned slot;
@@ -996,13 +996,13 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     uint64_t gt = gate_take();
     int seg_ops = 0;
     for (int i = 0; i < n; i++) if (ops[i].kind == 2 && ops[i].v) seg_ops++;
-    int defer = VKA_ENV("DM_VK_SUBMIT_COALESCE", 1) && !r && signal && !gt && !g_nx && !vka_gp_active &&
+    int defer = VKA_ENV("DM_VK_SUBMIT_COALESCE", 0) && !r && signal && !gt && !g_nx && !vka_gp_active &&
                 !VKA_ENV("DM_VK_PART_SERIAL", 0) && !VKA_ENV("DM_VK_SYNCLOG", 0) &&
                 !vka_nan_on() && !vka_texstats_on() && !vka_fog_probe_on() && seg_ops <= SEGQ;
     if (defer) {
         pthread_mutex_lock(&g_coal_mu);
-        if (g_ncoal >= COAL_MAX || (g_ncoal > 0 && (g_coal[g_ncoal - 1].signal >= signal || g_coal_segq + seg_ops > SEGQ))) coal_flush_locked();
-        g_coal[g_ncoal++] = (coal_ent){g_cb, fence, signal, ops, n, seg_ops, ks};
+        if (g_ncoal >= COAL_MAX || (g_ncoal > 0 && (g_coal[g_ncoal - 1].queue != S.serial || g_coal[g_ncoal - 1].signal >= signal || g_coal_segq + seg_ops > SEGQ))) coal_flush_locked();
+        g_coal[g_ncoal++] = (coal_ent){g_cb, fence, signal, S.serial, ops, n, seg_ops, ks};
         g_coal_segq += seg_ops;
         pthread_mutex_unlock(&g_coal_mu);
         g_t_cm_sub += now_ns() - tc1;

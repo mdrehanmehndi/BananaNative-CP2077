@@ -307,7 +307,7 @@ static int init_once(void) {
          pdr.conformanceVersion.minor, pdr.conformanceVersion.subminor, pdr.conformanceVersion.patch, V.props.driverVersion, vka_driver_tag() ? "custom (DM_VK_DRIVER)" : "the system's");
     VLOG("host build: " __DATE__ " " __TIME__ " (DM_VK_NAN_GUARD_FLOAT=%d DM_VK_NAN_TRAP=%d DM_VK_FIX_MIPGEN=%d DM_VK_GWRITE_OPT=%d DM_VK_POOL_FB_OPT=%d DM_VK_PFB_CLEAN_PSO=%d DM_VK_LAZY_STORAGE=%d DM_VK_MIP_STRIP=%d DM_VK_SUBMIT_COALESCE=%d)",
          VKA_ENV("DM_VK_NAN_GUARD_FLOAT", 1), VKA_ENV("DM_VK_NAN_TRAP", 0), VKA_ENV("DM_VK_FIX_MIPGEN", 1), VKA_ENV("DM_VK_GWRITE_OPT", 1), VKA_ENV("DM_VK_POOL_FB_OPT", 1),
-         VKA_ENV("DM_VK_PFB_CLEAN_PSO", 0), VKA_ENV("DM_VK_LAZY_STORAGE", 1), VKA_ENV("DM_VK_MIP_STRIP", 2048), VKA_ENV("DM_VK_SUBMIT_COALESCE", 1));
+         VKA_ENV("DM_VK_PFB_CLEAN_PSO", 0), VKA_ENV("DM_VK_LAZY_STORAGE", 1), VKA_ENV("DM_VK_MIP_STRIP", 0), VKA_ENV("DM_VK_SUBMIT_COALESCE", 0));
     V.driver_id = (int)pdr.driverID;
     if (vka_driver_tag()) {   // adrenotools hands back the system's driver when the custom one does not load (vka_driverpath.h): say so where the player's log shows it
         void vka_driver_lib(const char **dir, const char **name); int vka_driver_mapped(void); const char *dir, *name; vka_driver_lib(&dir, &name);
