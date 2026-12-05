@@ -305,8 +305,9 @@ static int init_once(void) {
     vk.vkGetPhysicalDeviceProperties2(V.pd, &p2);
     VLOG("driver: %s (%s), driver ID %d, conformance %u.%u.%u.%u, driver version %#x; %s", pdr.driverName, pdr.driverInfo, pdr.driverID, pdr.conformanceVersion.major,
          pdr.conformanceVersion.minor, pdr.conformanceVersion.subminor, pdr.conformanceVersion.patch, V.props.driverVersion, vka_driver_tag() ? "custom (DM_VK_DRIVER)" : "the system's");
-    VLOG("host build: " __DATE__ " " __TIME__ " (DM_VK_NAN_GUARD_FLOAT=%d DM_VK_NAN_TRAP=%d DM_VK_FIX_MIPGEN=%d DM_VK_GWRITE_OPT=%d DM_VK_POOL_FB_OPT=%d)",
-         VKA_ENV("DM_VK_NAN_GUARD_FLOAT", 1), VKA_ENV("DM_VK_NAN_TRAP", 0), VKA_ENV("DM_VK_FIX_MIPGEN", 1), VKA_ENV("DM_VK_GWRITE_OPT", 1), VKA_ENV("DM_VK_POOL_FB_OPT", 1));
+    VLOG("host build: " __DATE__ " " __TIME__ " (DM_VK_NAN_GUARD_FLOAT=%d DM_VK_NAN_TRAP=%d DM_VK_FIX_MIPGEN=%d DM_VK_GWRITE_OPT=%d DM_VK_POOL_FB_OPT=%d DM_VK_PFB_CLEAN_PSO=%d DM_VK_LAZY_STORAGE=%d DM_VK_MIP_STRIP=%d DM_VK_SUBMIT_COALESCE=%d)",
+         VKA_ENV("DM_VK_NAN_GUARD_FLOAT", 1), VKA_ENV("DM_VK_NAN_TRAP", 0), VKA_ENV("DM_VK_FIX_MIPGEN", 1), VKA_ENV("DM_VK_GWRITE_OPT", 1), VKA_ENV("DM_VK_POOL_FB_OPT", 1),
+         VKA_ENV("DM_VK_PFB_CLEAN_PSO", 0), VKA_ENV("DM_VK_LAZY_STORAGE", 1), VKA_ENV("DM_VK_MIP_STRIP", 2048), VKA_ENV("DM_VK_SUBMIT_COALESCE", 1));
     V.driver_id = (int)pdr.driverID;
     if (vka_driver_tag()) {   // adrenotools hands back the system's driver when the custom one does not load (vka_driverpath.h): say so where the player's log shows it
         void vka_driver_lib(const char **dir, const char **name); int vka_driver_mapped(void); const char *dir, *name; vka_driver_lib(&dir, &name);
@@ -517,7 +518,7 @@ VkResult vka_host_signal(VkSemaphore s, uint64_t v) {
     return vk.vkSignalSemaphore(V.dev, &si);
 }
 
-static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal, VkFence fence);
+static VkResult submit_x(const VkCommandBuffer *cbs, uint32_t ncb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal, VkFence fence);
 // Every vka_submit's time waiting for the queue's lock and in the driver's vkQueueSubmit, and the calls (cumulative; the pace cost line, vka_perf.c)
 static _Atomic uint64_t g_qs_lock_ns, g_qs_call_ns, g_qs_n;
 void vka_submit_stats(uint64_t *lock_ns, uint64_t *call_ns, uint64_t *n) { *lock_ns = g_qs_lock_ns; *call_ns = g_qs_call_ns; *n = g_qs_n; }
@@ -526,14 +527,17 @@ static _Atomic uint64_t g_qh_ns[4];
 void vka_qhold_add(int k, uint64_t ns) { g_qh_ns[k & 3] += ns; }
 void vka_qhold_stats(uint64_t *v) { for (int i = 0; i < 4; i++) v[i] = g_qh_ns[i]; }
 VkResult vka_submit(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal) {
-    return submit_x(cb, signal, nwait, wait, wait_vals, stages, bin_signal, VK_NULL_HANDLE);
+    return submit_x(cb ? &cb : NULL, cb ? 1 : 0, signal, nwait, wait, wait_vals, stages, bin_signal, VK_NULL_HANDLE);
 }
 // A submission with a fence of its own (vka_exec.c: a commit no timeline value signals yet, whose command buffer slot is reused once that fence is reached)
 VkResult vka_submit_fence(VkCommandBuffer cb, uint64_t signal, VkFence fence, uint64_t gate) {
-    VkSemaphore gs = gate ? vka_gate_sem() : VK_NULL_HANDLE; VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    return submit_x(cb, signal, gs ? 1 : 0, &gs, &gate, &st, VK_NULL_HANDLE, fence);
+    return vka_submit_multi(cb ? &cb : NULL, cb ? 1 : 0, signal, fence, gate);
 }
-static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal, VkFence fence) {
+VkResult vka_submit_multi(const VkCommandBuffer *cbs, uint32_t ncb, uint64_t signal, VkFence fence, uint64_t gate) {
+    VkSemaphore gs = gate ? vka_gate_sem() : VK_NULL_HANDLE; VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    return submit_x(cbs, ncb, signal, gs ? 1 : 0, &gs, &gate, &st, VK_NULL_HANDLE, fence);
+}
+static VkResult submit_x(const VkCommandBuffer *cbs, uint32_t ncb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal, VkFence fence) {
     VkSemaphore sig[2]; uint64_t sv[2]; uint32_t ns = 0;
     VkFence hf = signal && V.tl_host ? tls_fence() : VK_NULL_HANDLE;   // host-signalled timelines: the fence after which the host signals `signal`
     if (signal && !hf) { sig[ns] = V.tl; sv[ns++] = signal; }
@@ -548,7 +552,7 @@ static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, co
     vks_queue_locked(&nwait, ws, wv, wst);
     VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = nwait, .pWaitSemaphoreValues = wv, .signalSemaphoreValueCount = ns, .pSignalSemaphoreValues = sv};
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti, .waitSemaphoreCount = nwait, .pWaitSemaphores = ws, .pWaitDstStageMask = wst,
-                       .commandBufferCount = cb ? 1 : 0, .pCommandBuffers = &cb, .signalSemaphoreCount = ns, .pSignalSemaphores = sig};
+                       .commandBufferCount = ncb, .pCommandBuffers = ncb ? cbs : NULL, .signalSemaphoreCount = ns, .pSignalSemaphores = sig};
     VkResult r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(V.q, 1, &si, hf && !fence ? hf : fence);
     if (!r && hf && fence) { VkSubmitInfo e = {VK_STRUCTURE_TYPE_SUBMIT_INFO}; r = vk.vkQueueSubmit(V.q, 1, &e, hf); }   // the caller's fence and then the host signal's (an empty submission after it)
     if (hf) tls_queued(V.tl, signal, hf, r);
@@ -564,6 +568,7 @@ static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, co
 // Super Mario Bros. Wonder's program 1 hung when frame generation was switched on and off (the submission behind the gate never ran, the present never came back)
 int vka_queue_idle(void) {
     if (vka_hung()) return 0;
+    vka_exec_flush();
     uint64_t q = vka_fence_queued();
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &V.tl, .pValues = &q};
     int cw = q ? vka_worker_cpu_wait(q) : 0;
@@ -616,6 +621,7 @@ void vka_fence_cpu(uint64_t fence, void *ops, int n, void (*run)(void *, int)) {
 uint64_t vka_done(void) { return __atomic_load_n(&g_done, __ATOMIC_ACQUIRE); }
 int vka_wait_done(uint64_t fence, uint64_t timeout_ns) {
     if (vka_done() >= fence) return 1;
+    if (fence > vka_fence_queued()) vka_exec_flush();
     if (!timeout_ns) return 0;
     int cw = vka_worker_cpu_wait(fence);   // a queue the replay parked at a GPU wait (vka_qsched.h), or a gate, holding this fence back goes on once the worker is stuck
     struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
@@ -1088,6 +1094,7 @@ VkCommandBuffer vka_up_point(VkCommandBuffer cb) {
 }
 void vka_up_flush(void) {
     if (g_ui < 0) return;
+    vka_exec_flush();
     unsigned k = (unsigned)g_ui; g_ui = -1;
     VkCommandBuffer cb = g_ub[k].cb;
     vka_barrier(cb);   // everything the batch wrote, for every later submission on the queue

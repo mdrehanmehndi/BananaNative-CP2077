@@ -308,7 +308,7 @@ static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *c
             if (r) { free(ng); return r; }
         }
     }
-    if (VKA_ENV("DM_VK_POOL_FB_OPT", 1) && spv_is_fragment(code, nw)) {
+    if (VKA_ENV("DM_VK_POOL_FB_OPT", 1) && VKA_ENV("DM_VK_PFB_CLEAN_PSO", 0) && spv_is_fragment(code, nw)) {
         VkShaderModuleCreateInfo cc = *ci; cc.codeSize = nw * 4; cc.pCode = code;
         if (g_csm_next(d, &cc, a, &cm)) cm = VK_NULL_HANDLE;
     }

@@ -1550,7 +1550,8 @@ static int fs_uses_pool(const vka_shader *fs) {
 static inline VkPipeline gval_use(gval *g) {
     vka_pso_wait = 0;
     if (!g) return VK_NULL_HANDLE;
-    if (vka_tex_pfb_steady()) {
+    static int clean_pso = -1; if (clean_pso < 0) clean_pso = VKA_ENV("DM_VK_PFB_CLEAN_PSO", 0) && VKA_ENV("DM_VK_POOL_FB_OPT", 1);
+    if (clean_pso && vka_tex_pfb_steady()) {
         VkPipeline pc = __atomic_load_n(&g->p_clean, __ATOMIC_ACQUIRE);
         if (pc) return pc;
     }
@@ -1560,7 +1561,8 @@ static inline VkPipeline gval_use(gval *g) {
     return p;
 }
 static inline VkPipeline gval_use_gfx(gval *g, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k) {
-    if (g && sh[1] && VKA_ENV("DM_VK_POOL_FB_OPT", 1) && !__atomic_load_n(&g->clean_q, __ATOMIC_RELAXED)
+    static int clean_pso = -1; if (clean_pso < 0) clean_pso = VKA_ENV("DM_VK_PFB_CLEAN_PSO", 0) && VKA_ENV("DM_VK_POOL_FB_OPT", 1);
+    if (clean_pso && g && sh[1] && !__atomic_load_n(&g->clean_q, __ATOMIC_RELAXED)
         && !__atomic_load_n(&g->busy, __ATOMIC_RELAXED) && __atomic_load_n(&g->p, __ATOMIC_RELAXED)) {
         if (!__atomic_exchange_n(&g->clean_q, 1, __ATOMIC_RELAXED) && fs_uses_pool(sh[1])) opt_queue_ex(g, sh, lay, k, 1);
     }

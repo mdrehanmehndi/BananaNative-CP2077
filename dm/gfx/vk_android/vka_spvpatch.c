@@ -1180,7 +1180,7 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
     memset(dset, 0xff, bound * 4); memset(dbind, 0xff, bound * 4);
     uint32_t t_u32 = 0, t_bool = 0, p_uni_u32 = 0, model = UINT32_MAX;
     const uint32_t scb = w[1] >= 0x10300 ? SCStorageBuffer : SCUniform, blk = w[1] >= 0x10300 ? 2u : DecBufferBlock;   // (1.3 on: StorageBuffer and Block; before: Uniform and BufferBlock)
-    int vtx = 0, kill = 0, mem_writes = 0, has_early = 0, depth_mode = 0, nsites = 0, aspec = 0;
+    int vtx = 0, kill = 0, mem_writes = 0, has_early = 0, depth_mode = 0, nsites = 0, aspec = 0, has_img = 0;
     size_t first_fn = nw, first_annot = nw, last_ep = nw;
     for (size_t i = 5; i < nw;) {   // what the rewrite needs: types, the pool's variables, the sites, and whether a pixel shader's tests can run early
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
@@ -1199,7 +1199,7 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
             psc[w[i + 1]] = w[i + 2] + 1;
             if (op == OpTypePointer && len >= 4 && w[i + 2] == scb && w[i + 3] && w[i + 3] == t_u32 && !p_uni_u32) p_uni_u32 = w[i + 1];
         }
-        else if (op == OpVariable && len >= 4 && w[i + 2] < bound) { rt[w[i + 2]] = w[i + 1]; vsc[w[i + 2]] = w[i + 3] + 1; if (dset[w[i + 2]] == set && (dbind[w[i + 2]] == tex_binding || dbind[w[i + 2]] == 2)) pool[w[i + 2]] = 1; }
+        else if (op == OpVariable && len >= 4 && w[i + 2] < bound) { rt[w[i + 2]] = w[i + 1]; vsc[w[i + 2]] = w[i + 3] + 1; if (dset[w[i + 2]] == set && (dbind[w[i + 2]] == tex_binding || dbind[w[i + 2]] == 2)) { pool[w[i + 2]] = dbind[w[i + 2]] == 2 ? 2 : 1; if (pool[w[i + 2]] == 2) has_img = 1; } }
         else if ((op == OpConstant || op == OpSpecConstant || op == OpConstantNull || op == OpUndef) && len >= 3 && w[i + 2] < bound) rt[w[i + 2]] = w[i + 1];
         if (is_annot(op) && first_annot == nw) first_annot = i;
         if (op == OpFunction && first_fn == nw) first_fn = i;
@@ -1235,6 +1235,7 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
     uint32_t mk_u32 = t_u32 ? 0 : nb++, mk_bool = t_bool ? 0 : nb++; if (!t_u32) t_u32 = mk_u32; if (!t_bool) t_bool = mk_bool;
     uint32_t mk_pu = p_uni_u32 && !mk_u32 ? 0 : nb++; if (mk_pu) p_uni_u32 = mk_pu;
     uint32_t rta = nb++, st = nb++, pst = nb++, fbv = nb++, c0 = nb++, c1 = nb++, c5 = nb++, c31 = nb++, cmask = nb++;
+    uint32_t cimg = has_img ? nb++ : 0;   // word offset of the IMG_POOL (binding 2) bitmap half (32768 = PFB_BYTES / 4)
     if (!put_n(o, w, 5)) FAIL("out of memory");
     uint32_t cur = 0, cur_orig = 0, done[64]; int ndone = 0, in_fn = 0;
     for (size_t i = 5; i < nw;) {
@@ -1257,6 +1258,7 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
                             4u << 16 | OpVariable, pst, fbv, scb, 4u << 16 | OpConstant, t_u32, c0, 0, 4u << 16 | OpConstant, t_u32, c1, 1,
                             4u << 16 | OpConstant, t_u32, c5, 5, 4u << 16 | OpConstant, t_u32, c31, 31, 4u << 16 | OpConstant, t_u32, cmask, 0xFFFFFu};
             if (!put_n(o, x, sizeof x / 4)) FAIL("out of memory");
+            if (cimg) { uint32_t x2[] = {4u << 16 | OpConstant, t_u32, cimg, 32768u}; if (!put_n(o, x2, 4)) FAIL("out of memory"); }
         }
         if (op == OpFunction) in_fn = 1;
         else if (op == OpFunctionEnd) in_fn = 0;
@@ -1272,19 +1274,23 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
             i += len; continue;
         }
         if (in_fn && (op == OpAccessChain || op == OpInBoundsAccessChain) && len == 5 && in[3] < bound && pool[in[3]]) {
-            uint32_t x = in[4]; int seen = 0;
-            for (int k = 0; k < ndone; k++) if (done[k] == x) seen = 1;
+            uint32_t x = in[4]; uint8_t pk = pool[in[3]]; uint32_t dx = x | (pk == 2 ? 0x80000000u : 0u); int seen = 0;
+            for (int k = 0; k < ndone; k++) if (done[k] == dx) seen = 1;
             if (!seen) {
-                if (ndone < 64) done[ndone++] = x;
+                if (ndone < 64) done[ndone++] = dx;
                 (*sites)++;
                 int header = 0;
                 for (size_t j = i; j < nw;) { uint32_t oj = w[j] & 0xffff; if (oj == OpLoopMerge) header = 1; if (is_term(oj)) break; j += w[j] >> 16; }
                 uint32_t iu = x;
                 if (rt[x] != t_u32) { iu = nb++; uint32_t y[] = {4u << 16 | OpBitcast, t_u32, iu, x}; if (!put_n(o, y, 4)) FAIL("out of memory"); }
-                uint32_t m = nb++, wi = nb++, bt = nb++, bit = nb++, p = nb++;
-                uint32_t y[] = {5u << 16 | PF_BitwiseAnd, t_u32, m, iu, cmask, 5u << 16 | PF_ShiftRightLogical, t_u32, wi, m, c5, 5u << 16 | PF_BitwiseAnd, t_u32, bt, m, c31,
-                                5u << 16 | PF_ShiftLeftLogical, t_u32, bit, c1, bt, 6u << 16 | OpAccessChain, p_uni_u32, p, fbv, c0, wi};
-                if (!put_n(o, y, sizeof y / 4)) FAIL("out of memory");
+                uint32_t m = nb++, wi = nb++, bt = nb++, bit = nb++;
+                uint32_t y0[] = {5u << 16 | PF_BitwiseAnd, t_u32, m, iu, cmask, 5u << 16 | PF_ShiftRightLogical, t_u32, wi, m, c5, 5u << 16 | PF_BitwiseAnd, t_u32, bt, m, c31,
+                                 5u << 16 | PF_ShiftLeftLogical, t_u32, bit, c1, bt};
+                if (!put_n(o, y0, sizeof y0 / 4)) FAIL("out of memory");
+                uint32_t widx = wi;
+                if (pk == 2 && cimg) { widx = nb++; uint32_t ya[] = {5u << 16 | OpIAdd, t_u32, widx, wi, cimg}; if (!put_n(o, ya, 5)) FAIL("out of memory"); }
+                uint32_t p = nb++, y1[] = {6u << 16 | OpAccessChain, p_uni_u32, p, fbv, c0, widx};
+                if (!put_n(o, y1, sizeof y1 / 4)) FAIL("out of memory");
                 if (header) { uint32_t r = nb++, z[] = {7u << 16 | PF_AtomicOr, t_u32, r, p, c1, c0, bit}; if (!put_n(o, z, 7)) FAIL("out of memory"); }   // (scope Device, semantics None)
                 else {
                     uint32_t old = nb++, has = nb++, clr = nb++, a = nb++, l = nb++, r = nb++;
