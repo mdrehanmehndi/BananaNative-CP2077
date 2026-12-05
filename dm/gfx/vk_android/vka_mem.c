@@ -958,19 +958,28 @@ void vka_mem_describe(uint64_t addr, char *out, size_t n) {
 }
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp);
-    if (!g && addr >= atomic_load_explicit(&g_va_min, memory_order_acquire) && addr < atomic_load_explicit(&g_va_max, memory_order_acquire)) {
-        uint64_t pa = 0, vhi = 0;
-        if (va_translate(addr, &pa, NULL, &vhi)) {
-            uint64_t need = vhi - addr; if (len && need > len) need = len;
-            mtl_pool_need((const void *)(uintptr_t)addr, need ? need : 1, "a virtual pool address");
-            g = lookup((uintptr_t)addr, &tmp);
+    uint64_t vmin = atomic_load_explicit(&g_va_min, memory_order_acquire);
+    uint64_t vmax = atomic_load_explicit(&g_va_max, memory_order_acquire);
+    uint64_t end = len ? addr + len : addr + 1;
+    uint64_t cur = g ? (uint64_t)g->hi : addr;
+    while (cur < end) {
+        if (cur >= vmin && cur < vmax) {
+            uint64_t pa = 0, vhi = 0;
+            if (va_translate(cur, &pa, NULL, &vhi)) {
+                uint64_t need = vhi - cur; if (need > end - cur) need = end - cur;
+                mtl_pool_need((const void *)(uintptr_t)cur, need ? need : 1, "a virtual pool address");
+                const seg_t *ng = lookup((uintptr_t)cur, &tmp);
+                cur = (ng && (uint64_t)ng->hi > cur) ? (uint64_t)ng->hi : (vhi > cur ? vhi : cur + 1);
+                continue;
+            }
         }
+        uint64_t need = (end - cur <= (1ull << 20)) ? (end - cur) : 1;
+        mtl_pool_need((const void *)(uintptr_t)cur, need, "a placed lookup");
+        const seg_t *ng = lookup((uintptr_t)cur, &tmp);
+        if (!ng || (uint64_t)ng->hi <= cur) break;
+        cur = (uint64_t)ng->hi;
     }
-    if (!g) {
-        uint64_t need = (len && len <= (1ull << 20)) ? len : 1;
-        mtl_pool_need((const void *)(uintptr_t)addr, need, "a placed lookup");
-        g = lookup((uintptr_t)addr, &tmp);
-    }
+    g = lookup((uintptr_t)addr, &tmp);
     uint64_t n = 0;
     if (g) { n = g->hi - addr; if (n > len) n = len; *buf = g->buf; *off = addr - g->buf_lo; }
     return n;

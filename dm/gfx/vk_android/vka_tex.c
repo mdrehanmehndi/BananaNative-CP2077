@@ -3044,6 +3044,7 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
             pthread_mutex_unlock(&g_tmu);
             VkBufferView bv = vka_tbuf_view(id, 1);
             pthread_mutex_lock(&g_tmu);
+            if (!bv) dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, 1 << 20, id);
             if (bv && slot_put_locked(3, id, (VkImageView)(uintptr_t)bv, (uint64_t)atomic_load(&vka_seg_gen) + 1, 2)) {
                 bv_out[nw] = bv;
                 w[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_set, .dstBinding = 3, .dstArrayElement = (uint32_t)id, .descriptorCount = 1,
@@ -3102,7 +3103,7 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     }
     uint64_t im_ser = im ? im->serial : 0;
     im_unhold_locked(im);
-    if (im && (e->img || (ounce_target && iv))) { pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }
+    if (im && (e->img || iv)) { pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }
     uint32_t b0 = e->img ? 2 : 0;
     if (view && slot_put_locked((int)b0, id, view, ser, 2)) {
         ii[nw] = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
@@ -3757,13 +3758,15 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     nvn_pool_use(0);   // (write_tex takes it again for each ID, after letting g_tmu go: never twice on one thread)
     if (!g_set) { g_ntd = g_nsd = 0; if (g_tdflag) memset(g_tdflag, 0, 1 << 20); if (g_sdflag) memset(g_sdflag, 0, 4096 * 4); pthread_mutex_unlock(&g_tmu); return; }
     enum { BATCH = 64 }; VkWriteDescriptorSet w[BATCH]; VkDescriptorImageInfo ii[BATCH]; VkBufferView bv[BATCH]; int nw = 0;
-    for (int k = 0; k < g_ntd; k++) {
-        int id = g_tdirty[k]; g_tdflag[id] = 0;
+    int *td = g_tdirty, ntd = g_ntd, tdcap = g_tdcap;
+    g_tdirty = NULL; g_ntd = 0; g_tdcap = 0;
+    for (int k = 0; k < ntd; k++) {
+        int id = td[k]; g_tdflag[id] = 0;
         if (id >= (int)(g_treg[id].img ? g_nimg_slots : g_ntex_slots)) { VRED_ONCE("texture ID %d beyond the table", id); continue; }
         if (nw >= BATCH - 3) { slot_flush_updates_locked((uint32_t)nw, w); nw = 0; }
         nw += write_tex(id, cb, &w[nw], &ii[nw], &bv[nw]);
     }
-    g_ntd = 0;
+    if (!g_tdirty) { g_tdirty = td; g_tdcap = tdcap; } else free(td);
     for (int k = 0; k < g_nsd; k++) {
         int id = g_sdirty[k]; g_sdflag[id] = 0;
         if (id >= (int)g_nsamp_slots) { VRED_ONCE("sampler ID %d beyond the table (%u)", id, g_nsamp_slots); continue; }
