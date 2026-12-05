@@ -3091,7 +3091,7 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     uint64_t ser = view != g_null_view && im ? im->serial : 0;
     if (!dead && ounce && !e->img && g_nimg_slots && id >= (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT))
         VRED_ONCE("ounce image ID %d beyond img_pool table (%u)", id, g_nimg_slots);
-    VkImageView iv = (lazy && !dead && ounce && !e->img && g_nimg_slots && id > 0 && id < (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT)
+    VkImageView iv = (!dead && ounce && !e->img && g_nimg_slots && id > 0 && id < (int)g_nimg_slots && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT)
                       && !im->m.z && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples == 1 && (feats(view_fmt(e, im).vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
                      ? view_of(e, im, -1, 1, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     VkImageView uv = (!dead && !e->img && g_nutex_slots && id < (int)g_nutex_slots) ? utex_view(e, im, view) : VK_NULL_HANDLE;
@@ -3102,7 +3102,7 @@ static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDesc
     }
     uint64_t im_ser = im ? im->serial : 0;
     im_unhold_locked(im);
-    if (im && (e->img || (lazy && ounce_target && iv))) { pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }
+    if (im && (e->img || (ounce_target && iv))) { pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }
     uint32_t b0 = e->img ? 2 : 0;
     if (view && slot_put_locked((int)b0, id, view, ser, 2)) {
         ii[nw] = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
